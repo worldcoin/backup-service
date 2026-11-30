@@ -346,15 +346,11 @@ impl Environment {
         // `DISABLE_ATTESTATION_GATEWAY` is a legacy environment variable
     }
 
-    /// **Roll-out flag**. Delete archives nothing points to after a sync or a backup deletion. On
-    /// by default outside production; `false` anywhere is the kill switch.
+    /// **Kill switch**. On everywhere; `DELETE_UNUSED_ARCHIVES=false` stops deleting archives
+    /// after syncs and backup deletions.
     #[must_use]
     pub fn delete_unused_archives(&self) -> bool {
-        let default = match self {
-            Self::Staging | Self::Development { .. } => true,
-            Self::Production => false,
-        };
-        env_bool("DELETE_UNUSED_ARCHIVES", default)
+        env_bool("DELETE_UNUSED_ARCHIVES", true)
     }
 
     /// **Roll-out flag**. Enforce verifying signature over the `backup_account_id` on creation.
@@ -513,19 +509,6 @@ mod tests {
     fn test_env_flag_unset_returns_default() {
         assert!(env_bool("BACKUP_SERVICE_UNSET_FLAG", true));
         assert!(!env_bool("BACKUP_SERVICE_UNSET_FLAG", false));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_delete_unused_archives() {
-        env::remove_var("DELETE_UNUSED_ARCHIVES");
-        assert!(Environment::Staging.delete_unused_archives());
-        assert!(!Environment::Production.delete_unused_archives());
-
-        // Not `false`: storage tests in this process read the flag concurrently.
-        env::set_var("DELETE_UNUSED_ARCHIVES", "true");
-        assert!(Environment::Production.delete_unused_archives());
-        env::remove_var("DELETE_UNUSED_ARCHIVES");
     }
 
     #[test]
