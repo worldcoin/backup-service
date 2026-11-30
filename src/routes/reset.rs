@@ -79,15 +79,15 @@ pub async fn handler(
             .delete_backup(&backup_id)
             .await
             .map_err(ErrorResponse::from)?;
-        if let Err(error) = backup_lock.release().await {
-            tracing::warn!(message = "Failed to release backup lock", ?error);
-        }
 
         // Step 7: Delete all factors from FactorLookup (DynamoDB)
         factor_lookup
             .delete_all_by_backup_id(backup_id.clone())
             .await
             .map_err(ErrorResponse::from)?;
+        if let Err(error) = backup_lock.release().await {
+            tracing::warn!(message = "Failed to release backup lock", ?error);
+        }
 
         Ok(StatusCode::NO_CONTENT)
     }

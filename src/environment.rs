@@ -346,8 +346,8 @@ impl Environment {
         // `DISABLE_ATTESTATION_GATEWAY` is a legacy environment variable
     }
 
-    /// **Roll-out flag**. Delete archives nothing points to after a sync or a backup deletion. On by
-    /// default outside production; `false` anywhere is the kill switch.
+    /// **Roll-out flag**. Delete archives nothing points to after a sync or a backup deletion. On
+    /// by default outside production; `false` anywhere is the kill switch.
     #[must_use]
     pub fn delete_unused_archives(&self) -> bool {
         let default = match self {

@@ -264,7 +264,8 @@ impl RedisCacheManager {
     }
 
     /// Takes the backup's lock, held by every request that writes or deletes its archives: create,
-    /// sync, backup deletion, reset and main-factor deletion. The guard releases on drop; call
+    /// sync, backup deletion, reset and main-factor deletion. A deletion holds it until the factor
+    /// lookups are gone too, since a create can reuse the freed ID. The guard releases on drop; call
     /// [`RedisLockGuard::release`] when done, so the client's next request finds the lock free.
     ///
     /// # Errors

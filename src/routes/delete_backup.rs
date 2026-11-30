@@ -35,14 +35,14 @@ pub async fn handler(
         // Step 2: Delete the backup and the metadata
         let mut backup_lock = redis_cache_manager.lock_backup(&backup_id).await?;
         backup_storage.delete_backup(&backup_id).await?;
-        if let Err(error) = backup_lock.release().await {
-            tracing::warn!(message = "Failed to release backup lock", ?error);
-        }
 
         // Step 3: Delete all factors from `FactorLookup`
         factor_lookup
             .delete_all_by_backup_id(backup_id.clone())
             .await?;
+        if let Err(error) = backup_lock.release().await {
+            tracing::warn!(message = "Failed to release backup lock", ?error);
+        }
 
         Ok(StatusCode::NO_CONTENT)
     }

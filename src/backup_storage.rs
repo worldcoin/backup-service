@@ -803,7 +803,6 @@ impl BackupStorage {
         backup_id: &str,
         keep: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut keys = Vec::new();
         // Matches the legacy `{id}/backup` and every `{id}/backups/...` key, and nothing else.
         let mut pages = self
             .s3_client
@@ -812,18 +811,17 @@ impl BackupStorage {
             .prefix(format!("{backup_id}/backup"))
             .into_paginator()
             .send();
+        // A page holds at most 1000 keys, which is also the DeleteObjects limit.
         while let Some(page) = pages.next().await {
+            let mut objects = Vec::new();
             for object in page?.contents.unwrap_or_default() {
-                keys.extend(object.key);
+                let Some(key) = object.key else { continue };
+                if Some(key.as_str()) != keep {
+                    objects.push(ObjectIdentifier::builder().key(key).build()?);
+                }
             }
-        }
-        keys.retain(|key| Some(key.as_str()) != keep);
-
-        // One DeleteObjects request takes at most 1000 keys.
-        for chunk in keys.chunks(1000) {
-            let mut objects = Vec::with_capacity(chunk.len());
-            for key in chunk {
-                objects.push(ObjectIdentifier::builder().key(key).build()?);
+            if objects.is_empty() {
+                continue;
             }
             let output = self
                 .s3_client

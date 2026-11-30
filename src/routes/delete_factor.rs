@@ -80,17 +80,18 @@ pub async fn handler(
             return Err(ErrorResponse::bad_request(ErrorCode::FactorNotFound, "Factor not found in backup"));
         };
 
+        // Removing the last main factor deletes the backup, so main-factor deletion takes the lock.
+        let mut backup_lock = match request.scope {
+            FactorScope::Main => Some(redis_cache_manager.lock_backup(&backup_id).await?),
+            FactorScope::Sync => None,
+        };
+
         // Step 4: Delete the factor from the backup storage
         let metadata = match request.scope {
             FactorScope::Main => {
-                // Removing the last main factor deletes the backup and its archives.
-                let mut backup_lock = redis_cache_manager.lock_backup(&backup_id).await?;
                 let result = backup_storage
                     .remove_factor(&backup_id, &factor_id, encryption_key.as_ref())
                     .await?;
-                if let Err(error) = backup_lock.release().await {
-                    tracing::warn!(message = "Failed to release backup lock", ?error);
-                }
                match result {
                 DeletionResult::BackupDeleted => {
                     None
@@ -131,6 +132,11 @@ pub async fn handler(
             factor_lookup
                 .delete(request.scope, &factor_to_delete.as_factor_to_lookup(&environment))
                 .await?;
+        }
+        if let Some(backup_lock) = backup_lock.as_mut() {
+            if let Err(error) = backup_lock.release().await {
+                tracing::warn!(message = "Failed to release backup lock", ?error);
+            }
         }
 
         Ok(Json(DeleteFactorResponse { backup_deleted, backup_metadata: metadata.map(|m| m.exported()) }))
