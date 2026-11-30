@@ -65,6 +65,9 @@ pub async fn handler(
     let span = tracing::info_span!("reset_backup", backup_id = %backup_id);
 
     async move {
+        // Taken before the challenge token is used, so a lock conflict leaves it valid for a retry.
+        let mut backup_lock = redis_cache_manager.lock_backup(&backup_id).await?;
+
         // Step 5: Mark the challenge token as used (replay protection)
         redis_cache_manager
             .use_challenge_token(request.challenge_token.clone())
@@ -76,6 +79,9 @@ pub async fn handler(
             .delete_backup(&backup_id)
             .await
             .map_err(ErrorResponse::from)?;
+        if let Err(error) = backup_lock.release().await {
+            tracing::warn!(message = "Failed to release backup lock", ?error);
+        }
 
         // Step 7: Delete all factors from FactorLookup (DynamoDB)
         factor_lookup

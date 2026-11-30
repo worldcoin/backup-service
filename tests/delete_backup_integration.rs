@@ -9,6 +9,7 @@ use aws_sdk_s3::error::SdkError;
 use axum::http::StatusCode;
 use backup_service::environment::Environment;
 use backup_service::factor_lookup::{FactorLookup, FactorToLookup, ReadConsistency};
+use backup_service::redis_cache::RedisCacheManager;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use http_body_util::BodyExt;
@@ -34,6 +35,14 @@ async fn get_delete_backup_challenge() -> serde_json::Value {
 async fn verify_backup_deleted(backup_id: &str) {
     let s3_client = common::get_test_s3_client().await;
     let bucket_name = "backup-service-bucket";
+    let remaining = s3_client
+        .list_objects_v2()
+        .bucket(bucket_name)
+        .prefix(format!("{backup_id}/"))
+        .send()
+        .await
+        .unwrap();
+    assert!(remaining.contents().is_empty());
     let metadata_key = format!("{backup_id}/metadata");
 
     let metadata_result = s3_client
@@ -150,6 +159,42 @@ async fn test_delete_backup_happy_path() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// A deletion that finds the backup locked by another request returns 423 and deletes nothing.
+#[tokio::test]
+async fn test_delete_backup_while_locked() {
+    let (_, response, sync_secret_key) =
+        create_test_backup_with_sync_keypair(b"TEST BACKUP DATA").await;
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let create_response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let backup_id = create_response["backupId"].as_str().unwrap();
+    let environment = Environment::development(None);
+    let cache = RedisCacheManager::new(environment, environment.cache_default_ttl())
+        .await
+        .unwrap();
+    let mut lock = cache.lock_backup(backup_id).await.unwrap();
+
+    let challenge_response = get_delete_backup_challenge().await;
+    let delete_response = send_post_request(
+        "/v1/delete-backup",
+        json!({
+            "authorization": {
+                "kind": "EC_KEYPAIR",
+                "publicKey": STANDARD.encode(sync_secret_key.public_key().to_sec1_bytes()),
+                "signature": sign_keypair_challenge(
+                    &sync_secret_key,
+                    challenge_response["challenge"].as_str().unwrap(),
+                ),
+            },
+            "challengeToken": challenge_response["token"],
+        }),
+    )
+    .await;
+    lock.release().await.unwrap();
+
+    assert_eq!(delete_response.status(), StatusCode::LOCKED);
+    verify_s3_metadata_exists(backup_id).await;
 }
 
 /// Failure case - incorrectly signed request

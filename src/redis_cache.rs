@@ -7,6 +7,13 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use types::OidcProvider;
 
+/// Still named after sync, its first user, so pods on the previous release share it while a deploy
+/// rolls out.
+const BACKUP_LOCK_PREFIX: &str = "sync_backup_lock:";
+/// Longer than the 30-second request timeout, so the lock cannot expire under a running request.
+/// It only runs out on its own when a pod dies while holding it.
+const BACKUP_LOCK_TTL_SECS: u64 = 40;
+
 /// The `RedisCacheManager` introduces a simple and generic cache layer on top of `Redis`.
 ///
 /// # Use Cases
@@ -253,6 +260,23 @@ impl RedisCacheManager {
             ttl_seconds.unwrap_or(self.default_ttl.as_secs()),
         )
         .await
+    }
+
+    /// Takes the backup's lock, held by every request that writes or deletes its archives: create,
+    /// sync, backup deletion, reset and main-factor deletion. The guard releases on drop; call
+    /// [`RedisLockGuard::release`] when done, so the client's next request finds the lock free.
+    ///
+    /// # Errors
+    /// * `RedisCacheError::Locked` - if another request holds the lock
+    /// * `RedisCacheError::RedisError` - if there's an unexpected failure with Redis
+    pub async fn lock_backup(&self, backup_id: &str) -> Result<RedisLockGuard, RedisCacheError> {
+        self.try_acquire_lock_guard(BACKUP_LOCK_PREFIX, backup_id, Some(BACKUP_LOCK_TTL_SECS))
+            .await
+            .inspect_err(|error| {
+                if let RedisCacheError::Locked = error {
+                    metrics::counter!("backup_lock_conflicts_total").increment(1);
+                }
+            })
     }
 
     pub async fn is_ready(&self) -> bool {

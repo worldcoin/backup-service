@@ -11,6 +11,7 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use backup_service::environment::Environment;
 use backup_service::factor_lookup::{FactorLookup, FactorToLookup, ReadConsistency};
+use backup_service::redis_cache::RedisCacheManager;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use http_body_util::BodyExt;
@@ -55,6 +56,14 @@ async fn get_reset_challenge(backup_account_id: &str) -> serde_json::Value {
 async fn verify_backup_deleted(backup_id: &str) {
     let s3_client = get_test_s3_client().await;
     let bucket_name = "backup-service-bucket";
+    let remaining = s3_client
+        .list_objects_v2()
+        .bucket(bucket_name)
+        .prefix(format!("{backup_id}/"))
+        .send()
+        .await
+        .unwrap();
+    assert!(remaining.contents().is_empty());
     let metadata_key = format!("{backup_id}/metadata");
 
     let metadata_result = s3_client
@@ -242,6 +251,39 @@ async fn test_reset_backup_happy_path() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// A reset that finds the backup locked returns 423 without using the challenge token, so the
+/// same signed challenge works once the lock is free.
+#[tokio::test]
+async fn test_reset_backup_while_locked_keeps_the_challenge_token() {
+    let backup_account_secret_key = k256::SecretKey::generate();
+    let (backup_account_id, _, _) =
+        create_test_backup_with_backup_account_id(&backup_account_secret_key, b"TEST BACKUP DATA")
+            .await;
+    let challenge_response = get_reset_challenge(&backup_account_id).await;
+    let request = json!({
+        "backupAccountId": backup_account_id,
+        "signature": sign_challenge_with_backup_key(
+            &backup_account_secret_key,
+            challenge_response["challenge"].as_str().unwrap(),
+        ),
+        "challengeToken": challenge_response["token"],
+    });
+    let environment = Environment::development(None);
+    let cache = RedisCacheManager::new(environment, environment.cache_default_ttl())
+        .await
+        .unwrap();
+
+    let mut lock = cache.lock_backup(&backup_account_id).await.unwrap();
+    let locked_response = send_post_request("/v1/reset", request.clone()).await;
+    lock.release().await.unwrap();
+    assert_eq!(locked_response.status(), StatusCode::LOCKED);
+    verify_s3_metadata_exists(&backup_account_id).await;
+
+    let reset_response = send_post_request("/v1/reset", request).await;
+    assert_eq!(reset_response.status(), StatusCode::NO_CONTENT);
+    verify_backup_deleted(&backup_account_id).await;
 }
 
 /// Failure case - incorrectly signed request

@@ -298,9 +298,17 @@ impl From<BackupManagerError> for ErrorResponse {
             | BackupManagerError::SerdeJsonError(_)
             | BackupManagerError::GetObjectError(_)
             | BackupManagerError::ByteStreamError(_)
-            | BackupManagerError::DeleteObjectError(_) => {
+            | BackupManagerError::DeleteObjectError(_)
+            | BackupManagerError::ListObjectsError(_)
+            | BackupManagerError::DeleteObjectsError(_)
+            | BackupManagerError::ArchiveDeletionRejected { .. }
+            | BackupManagerError::BuildRequestError(_) => {
                 tracing::error!(message = "Backup Manager Error", error = ?err);
                 ErrorResponse::internal_server_error()
+            }
+            BackupManagerError::BackupChangedDuringRead => {
+                tracing::info!(message = "Backup changed during read", error = ?err);
+                ErrorResponse::locked()
             }
             BackupManagerError::SyncFactorMustBeKeypair => {
                 tracing::info!(message = "Sync factor must be a keypair", error = ?err);

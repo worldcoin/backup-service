@@ -5,6 +5,7 @@ use crate::backup_storage::BackupStorage;
 use crate::challenge_manager::ChallengeContext;
 use crate::error::ErrorResponse;
 use crate::factor_lookup::FactorLookup;
+use crate::redis_cache::RedisCacheManager;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use tracing::Instrument;
@@ -15,6 +16,7 @@ pub async fn handler(
     Extension(backup_storage): Extension<Arc<BackupStorage>>,
     Extension(factor_lookup): Extension<Arc<FactorLookup>>,
     Extension(auth_handler): Extension<AuthHandler>,
+    Extension(redis_cache_manager): Extension<Arc<RedisCacheManager>>,
     request: Json<DeleteBackupRequest>,
 ) -> Result<StatusCode, ErrorResponse> {
     // Step 1: Auth. Verify the solved challenge
@@ -31,7 +33,11 @@ pub async fn handler(
 
     async move {
         // Step 2: Delete the backup and the metadata
+        let mut backup_lock = redis_cache_manager.lock_backup(&backup_id).await?;
         backup_storage.delete_backup(&backup_id).await?;
+        if let Err(error) = backup_lock.release().await {
+            tracing::warn!(message = "Failed to release backup lock", ?error);
+        }
 
         // Step 3: Delete all factors from `FactorLookup`
         factor_lookup

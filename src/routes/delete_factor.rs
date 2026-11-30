@@ -6,6 +6,7 @@ use crate::challenge_manager::ChallengeContext;
 use crate::environment::Environment;
 use crate::error::ErrorResponse;
 use crate::factor_lookup::FactorLookup;
+use crate::redis_cache::RedisCacheManager;
 use aide::transform::TransformOperation;
 use axum::{Extension, Json};
 use tracing::Instrument;
@@ -29,6 +30,7 @@ pub async fn handler(
     Extension(backup_storage): Extension<Arc<BackupStorage>>,
     Extension(factor_lookup): Extension<Arc<FactorLookup>>,
     Extension(auth_handler): Extension<AuthHandler>,
+    Extension(redis_cache_manager): Extension<Arc<RedisCacheManager>>,
     request: Json<DeleteFactorRequest>,
 ) -> Result<Json<DeleteFactorResponse>, ErrorResponse> {
     // Step 1: Extract the factor IDs from the request
@@ -81,9 +83,14 @@ pub async fn handler(
         // Step 4: Delete the factor from the backup storage
         let metadata = match request.scope {
             FactorScope::Main => {
+                // Removing the last main factor deletes the backup and its archives.
+                let mut backup_lock = redis_cache_manager.lock_backup(&backup_id).await?;
                 let result = backup_storage
                     .remove_factor(&backup_id, &factor_id, encryption_key.as_ref())
                     .await?;
+                if let Err(error) = backup_lock.release().await {
+                    tracing::warn!(message = "Failed to release backup lock", ?error);
+                }
                match result {
                 DeletionResult::BackupDeleted => {
                     None
