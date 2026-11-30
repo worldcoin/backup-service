@@ -346,13 +346,6 @@ impl Environment {
         // `DISABLE_ATTESTATION_GATEWAY` is a legacy environment variable
     }
 
-    /// **Kill switch**. On everywhere; `DELETE_UNUSED_ARCHIVES=false` stops deleting archives
-    /// after syncs and backup deletions.
-    #[must_use]
-    pub fn delete_unused_archives(&self) -> bool {
-        env_bool("DELETE_UNUSED_ARCHIVES", true)
-    }
-
     /// **Roll-out flag**. Enforce verifying signature over the `backup_account_id` on creation.
     #[must_use]
     pub fn enforce_backup_account_proof(&self) -> bool {

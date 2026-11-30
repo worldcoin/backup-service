@@ -770,9 +770,6 @@ impl BackupStorage {
         keep: Option<&str>,
         operation: &'static str,
     ) {
-        if !self.environment.delete_unused_archives() {
-            return;
-        }
         let cleanup = self.delete_archives(backup_id, keep);
         let reason = match tokio::time::timeout(ARCHIVE_CLEANUP_TIMEOUT, cleanup).await {
             Ok(Ok(())) => return,
