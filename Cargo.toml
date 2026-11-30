@@ -11,7 +11,7 @@ types = { package = "backup-service-types", path = "types" }
 base64 = "0.22.1"
 chrono = { version = "0.4.44", features = ["serde"] }
 hex = "0.4.3"
-openidconnect = "4.0.1"
+openidconnect = "4.1.0"
 rand = "0.8.6"
 schemars = "0.8.21"
 serde = { version = "1.0.219", features = ["derive"] }
