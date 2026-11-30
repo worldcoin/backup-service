@@ -15,9 +15,9 @@ pub async fn handler(
     Extension(backup_storage): Extension<Arc<BackupStorage>>,
     Json(request): Json<RetrieveMetadataRequest>,
 ) -> Result<Json<ExportedBackupMetadata>, ErrorResponse> {
-    // Step 1: Auth. Verify the solved challenge. No account lock: this route only reads metadata.
+    // Step 1: Auth. Verify the solved challenge
     let backup_metadata = auth_handler
-        .verify_without_lock(
+        .verify(
             &request.authorization,
             FactorScope::Sync,
             ChallengeContext::RetrieveMetadata {},
@@ -52,5 +52,7 @@ pub async fn handler(
     }
 
     // Step 2: Return the backup metadata
-    Ok(Json(backup_metadata.exported()))
+    let exported_metadata = backup_metadata.exported();
+
+    Ok(Json(exported_metadata))
 }

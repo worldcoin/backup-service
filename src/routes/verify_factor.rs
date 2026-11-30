@@ -21,9 +21,8 @@ pub async fn handler(
     headers: HeaderMap,
     request: Json<VerifyFactorRequest>,
 ) -> Result<Json<VerifyFactorResponse>, ErrorResponse> {
-    // No account lock: this route only reads metadata to check the factor.
     let AuthenticationResult { backup_id, .. } = auth_handler
-        .verify_without_lock(
+        .verify(
             &request.authorization,
             FactorScope::Main,
             ChallengeContext::VerifyFactor {},

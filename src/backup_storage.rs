@@ -1,6 +1,5 @@
 use crate::backup_metadata::{BackupMetadata, Factor, FactorKind};
 use crate::environment::Environment;
-use crate::redis_cache::{RedisCacheError, RedisLockGuard};
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
@@ -118,13 +117,30 @@ impl BackupStorage {
         Ok(())
     }
 
+    /// Retrieves a backup and metadata from S3 by backup ID, which is linked to credential using
+    /// separate `FactorLookup` service.
+    ///
+    /// If the backup or metadata does not exist, None is returned.
+    ///
+    /// # Errors
+    /// * If the metadata cannot be deserialized from JSON, `BackupManagerError::SerdeJsonError` is returned.
+    /// * If the backup or metadata cannot be downloaded from S3, `BackupManagerError::GetObjectError` is returned.
+    /// * If the backup or metadata cannot be converted to bytes, `BackupManagerError::ByteStreamError` is returned.
+    pub async fn get_by_backup_id(
+        &self,
+        backup_id: &str,
+    ) -> Result<Option<FoundBackup>, BackupManagerError> {
+        let Some((metadata, _)) = self.get_metadata_by_backup_id(backup_id).await? else {
+            return Ok(None);
+        };
+        let backup = self.get_backup_by_metadata(&metadata).await?;
+        Ok(backup.map(|backup| FoundBackup { backup, metadata }))
+    }
+
     /// Retrieves metadata from S3 by backup ID, which is linked to credential using
     /// separate `FactorLookup` service.
     ///
     /// If the metadata does not exist, None is returned.
-    ///
-    /// Needs no account lock: one GET returns one complete version of the object, and metadata
-    /// writes are conditional on the `ETag` returned here.
     ///
     /// # Errors
     /// * If the metadata cannot be deserialized from JSON, `BackupManagerError::SerdeJsonError` is returned.
@@ -155,24 +171,13 @@ impl BackupStorage {
 
     /// Retrieves the exact archive selected by a previously read metadata snapshot.
     ///
-    /// Requires the account lock, because sync and deletion remove archives: the read runs
-    /// through [`RedisLockGuard::run`], so no archive can be deleted while it downloads.
-    ///
     /// If the backup does not exist, None is returned.
     ///
     /// # Errors
-    /// * If the lock is no longer held, `BackupManagerError::AccountLock` is returned.
+    /// * If the backup cannot be deserialized from JSON, `BackupManagerError::SerdeJsonError` is returned.
     /// * If the backup cannot be downloaded from S3, `BackupManagerError::GetObjectError` is returned.
     /// * If the backup cannot be converted to bytes, `BackupManagerError::ByteStreamError` is returned.
     pub async fn get_backup_by_metadata(
-        &self,
-        metadata: &BackupMetadata,
-        account_lock: &RedisLockGuard,
-    ) -> Result<Option<Vec<u8>>, BackupManagerError> {
-        account_lock.run(self.fetch_archive(metadata)).await
-    }
-
-    async fn fetch_archive(
         &self,
         metadata: &BackupMetadata,
     ) -> Result<Option<Vec<u8>>, BackupManagerError> {
@@ -195,7 +200,6 @@ impl BackupStorage {
     }
 
     /// Uploads a new archive and conditionally publishes it with its manifest hash.
-    /// Returns the previous archive key for cleanup after publication succeeds.
     ///
     /// # Errors
     /// * `BackupManagerError::BackupNotFound` - if the backup was deleted while updating.
@@ -209,7 +213,7 @@ impl BackupStorage {
         backup: Bytes,
         current_manifest_hash: String,
         new_manifest_hash: String,
-    ) -> Result<String, BackupManagerError> {
+    ) -> Result<(), BackupManagerError> {
         let Some((mut metadata, e_tag)) = self.get_metadata_by_backup_id(backup_id).await? else {
             return Err(BackupManagerError::BackupNotFound);
         };
@@ -222,7 +226,6 @@ impl BackupStorage {
             return Err(BackupManagerError::ManifestHashMismatch);
         }
 
-        let previous_archive = get_backup_key(&metadata.id, metadata.archive_id.as_deref());
         metadata.archive_id = Some(self.upload_archive(backup_id, backup).await?);
         metadata.manifest_hash = new_manifest_hash;
 
@@ -236,7 +239,7 @@ impl BackupStorage {
             .await;
 
         match result {
-            Ok(_) => Ok(previous_archive),
+            Ok(_) => Ok(()),
             Err(SdkError::ServiceError(err)) if err.raw().status().as_u16() == 404 => {
                 tracing::warn!(message = "Backup deleted while syncing", backup_id);
                 Err(BackupManagerError::BackupNotFound)
@@ -709,92 +712,22 @@ impl BackupStorage {
         Ok(metadata)
     }
 
-    /// Deletes a backup: its metadata, then every archive stored for the account. The caller must
-    /// hold the account lock.
+    /// Unpublishes a backup, retaining its archives for readers holding a metadata snapshot.
     ///
     /// # Errors
-    /// - Will return S3 errors, or `DeletionRejected` if the metadata changed after it was read.
-    /// - After deleting the metadata, attempts every archive and returns the first deletion error.
+    /// - Will return S3 errors if the backup or metadata does not exist or something else goes wrong deleting from S3.
     pub async fn delete_backup(
         &self,
         backup_id: &str,
     ) -> Result<DeletionResult, BackupManagerError> {
-        let Some((_, e_tag)) = self.get_metadata_by_backup_id(backup_id).await? else {
-            return Ok(DeletionResult::BackupDeleted);
-        };
-        let e_tag = e_tag.ok_or(BackupManagerError::ETagNotFound)?;
-        let mut keys = vec![get_backup_key(backup_id, None)];
-        let mut pages = self
-            .s3_client
-            .list_objects_v2()
-            .bucket(self.environment.s3_bucket())
-            .prefix(format!("{backup_id}/backups/"))
-            .into_paginator()
-            .send();
-        while let Some(page) = pages.next().await {
-            for archive in page?.contents.unwrap_or_default() {
-                keys.extend(archive.key);
-            }
-        }
-
-        let deletion = self
-            .s3_client
-            .delete_objects()
-            .bucket(self.environment.s3_bucket())
-            .delete(
-                aws_sdk_s3::types::Delete::builder()
-                    .objects(
-                        aws_sdk_s3::types::ObjectIdentifier::builder()
-                            .key(get_metadata_key(backup_id))
-                            .e_tag(e_tag.trim_matches('"'))
-                            .build()?,
-                    )
-                    .build()?,
-            )
-            .send()
-            .await?;
-        if let Some(error) = deletion.errors().first() {
-            return Err(BackupManagerError::DeletionRejected(format!(
-                "{}: {}",
-                get_metadata_key(backup_id),
-                error.code().unwrap_or("unknown error")
-            )));
-        }
-
-        // Metadata is gone, so a retry cannot reach these keys again: attempt all of them.
-        let mut first_error = None;
-        for key in keys {
-            if let Err(error) = self.delete_archive(&key).await {
-                metrics::counter!("backup_archive_cleanup_failures_total", "operation" => "delete")
-                    .increment(1);
-                tracing::warn!(
-                    message = "Backup metadata deleted but archive deletion failed",
-                    backup_id,
-                    key = %key,
-                    ?error
-                );
-                first_error.get_or_insert(error);
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-
-        Ok(DeletionResult::BackupDeleted)
-    }
-
-    /// Deletes a retired archive while the caller holds the account lock.
-    ///
-    /// # Errors
-    /// Returns the S3 error if deletion cannot be confirmed.
-    pub async fn delete_archive(&self, key: &str) -> Result<(), BackupManagerError> {
         self.s3_client
             .delete_object()
             .bucket(self.environment.s3_bucket())
-            .key(key)
+            .key(get_metadata_key(backup_id))
             .send()
             .await?;
-        Ok(())
+
+        Ok(DeletionResult::BackupDeleted)
     }
 
     /// Checks whether a backup exists for a specific ID.
@@ -834,6 +767,11 @@ impl BackupStorage {
     }
 }
 
+pub struct FoundBackup {
+    pub backup: Vec<u8>,
+    pub metadata: BackupMetadata,
+}
+
 fn get_backup_key(backup_id: &str, archive_id: Option<&str>) -> String {
     match archive_id {
         Some(archive_id) => format!("{backup_id}/backups/{archive_id}"),
@@ -867,10 +805,6 @@ impl PartialEq for DeletionResult {
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum BackupManagerError {
-    #[error(transparent)]
-    AccountLock(#[from] RedisCacheError),
-    #[error("Failed to list backup archives: {0:?}")]
-    ListObjectsError(#[from] SdkError<aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error>),
     #[error("Failed to upload object to S3: {0:?}")]
     PutObjectError(#[from] SdkError<aws_sdk_s3::operation::put_object::PutObjectError>),
     #[error("Failed to download object from S3: {0:?}")]
@@ -895,12 +829,6 @@ pub enum BackupManagerError {
     ETagNotFound,
     #[error("Failed to delete object from S3: {0:?}")]
     DeleteObjectError(#[from] SdkError<aws_sdk_s3::operation::delete_object::DeleteObjectError>),
-    #[error("Failed to delete S3 objects: {0}")]
-    DeleteObjectsError(#[from] SdkError<aws_sdk_s3::operation::delete_objects::DeleteObjectsError>),
-    #[error("S3 rejected deletion of {0}")]
-    DeletionRejected(String),
-    #[error("Failed to build S3 request: {0}")]
-    BuildRequestError(#[from] aws_sdk_s3::error::BuildError),
     #[error(
         "Update conflict. The provided manifest hash does not match the current manifest hash. Sync the latest state first."
     )]
@@ -930,25 +858,6 @@ mod tests {
     use std::sync::Arc;
     use types::ErrorCode;
     use uuid::Uuid;
-
-    struct FoundBackup {
-        backup: Vec<u8>,
-        metadata: BackupMetadata,
-    }
-
-    impl BackupStorage {
-        /// Reads what storage holds without the account lock; tests only.
-        async fn get_by_backup_id(
-            &self,
-            backup_id: &str,
-        ) -> Result<Option<FoundBackup>, BackupManagerError> {
-            let Some((metadata, _)) = self.get_metadata_by_backup_id(backup_id).await? else {
-                return Ok(None);
-            };
-            let backup = self.fetch_archive(&metadata).await?;
-            Ok(backup.map(|backup| FoundBackup { backup, metadata }))
-        }
-    }
 
     fn gen_backup_id() -> String {
         let mut test_backup_id: [u8; 32] = [0; 32];
@@ -2483,7 +2392,11 @@ mod tests {
         assert_eq!(committed.metadata.manifest_hash, "02".repeat(32));
         assert!(committed.metadata.archive_id.is_some());
         assert_eq!(
-            storage.fetch_archive(&original).await.unwrap().unwrap(),
+            storage
+                .get_backup_by_metadata(&original)
+                .await
+                .unwrap()
+                .unwrap(),
             b"old"
         );
         assert!(serde_json::to_value(committed.metadata.exported())
@@ -2559,7 +2472,7 @@ mod tests {
         assert_eq!(committed.metadata.manifest_hash, hash);
         assert_eq!(
             storage
-                .fetch_archive(&snapshot.metadata)
+                .get_backup_by_metadata(&snapshot.metadata)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -2682,6 +2595,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deletion_unpublishes_without_invalidating_an_existing_reader() {
+        let (storage, _, _) = storage().await;
+        let original = metadata();
+        storage
+            .create(b"old".to_vec().into(), &original)
+            .await
+            .unwrap();
+        let snapshot = storage
+            .get_by_backup_id(&original.id)
+            .await
+            .unwrap()
+            .unwrap();
+        storage.delete_backup(&original.id).await.unwrap();
+        assert!(!storage.does_backup_exist(&original.id).await.unwrap());
+        assert!(storage
+            .get_by_backup_id(&original.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            storage
+                .get_backup_by_metadata(&snapshot.metadata)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"old"
+        );
+        storage
+            .create(b"replacement".to_vec().into(), &original)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_backup_by_metadata(&snapshot.metadata)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"old"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_upload_or_metadata_commit_keeps_the_published_backup() {
         let (storage, _, environment) = storage().await;
         let original = metadata();
@@ -2782,204 +2737,5 @@ mod tests {
             assert_eq!(committed.backup, b"old");
             assert_eq!(committed.metadata, snapshot);
         }
-    }
-    #[tokio::test]
-    async fn deletion_removes_archives_before_recreation() {
-        let (storage, _, _) = storage().await;
-        let original = metadata();
-        storage
-            .create(b"old".to_vec().into(), &original)
-            .await
-            .unwrap();
-        let snapshot = storage
-            .get_by_backup_id(&original.id)
-            .await
-            .unwrap()
-            .unwrap();
-        storage.delete_backup(&original.id).await.unwrap();
-        assert!(!storage.does_backup_exist(&original.id).await.unwrap());
-        assert!(storage
-            .get_by_backup_id(&original.id)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(storage
-            .fetch_archive(&snapshot.metadata)
-            .await
-            .unwrap()
-            .is_none());
-        storage
-            .create(b"replacement".to_vec().into(), &original)
-            .await
-            .unwrap();
-        assert!(storage
-            .fetch_archive(&snapshot.metadata)
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn failed_conditional_delete_preserves_archives() {
-        let (_, _, environment) = storage().await;
-        let metadata = metadata();
-        let mut server = mockito::Server::new_async().await;
-        let client = S3Client::from_conf(
-            environment
-                .s3_client_config()
-                .await
-                .to_builder()
-                .endpoint_url(server.url())
-                .retry_config(RetryConfig::disabled())
-                .build(),
-        );
-        let storage = BackupStorage::new(environment, Arc::new(client));
-        let path = format!("/{}/{}/metadata", environment.s3_bucket(), metadata.id);
-        let read = server
-            .mock("GET", path.as_str())
-            .match_query(Matcher::Any)
-            .with_header("etag", "\"original\"")
-            .with_body(serde_json::to_vec(&metadata).unwrap())
-            .create_async()
-            .await;
-        let list = server
-            .mock(
-                "GET",
-                Matcher::Regex(format!("^/{}/?$", environment.s3_bucket())),
-            )
-            .match_query(Matcher::Any)
-            .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
-            .create_async()
-            .await;
-        // LocalStack 4.14 ignores batch-delete ETags, so exercise the AWS contract here.
-        let deletion = server.mock("POST", Matcher::Regex(format!("^/{}/?$", environment.s3_bucket())))
-            .match_query(Matcher::Any)
-            .match_body(Matcher::Regex("<ETag>original</ETag>".into()))
-            .with_body(format!("<DeleteResult><Error><Key>{}/metadata</Key><Code>PreconditionFailed</Code></Error></DeleteResult>", metadata.id))
-            .create_async().await;
-        let archives = server
-            .mock("DELETE", Matcher::Any)
-            .expect(0)
-            .create_async()
-            .await;
-        let result = storage.delete_backup(&metadata.id).await;
-        assert!(
-            matches!(result, Err(BackupManagerError::DeletionRejected(_))),
-            "{result:?}"
-        );
-        read.assert_async().await;
-        list.assert_async().await;
-        deletion.assert_async().await;
-        archives.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn failed_archive_deletion_still_attempts_every_archive() {
-        let (_, _, environment) = storage().await;
-        let metadata = metadata();
-        let id = &metadata.id;
-        let bucket = environment.s3_bucket();
-        let mut server = mockito::Server::new_async().await;
-        let client = S3Client::from_conf(
-            environment
-                .s3_client_config()
-                .await
-                .to_builder()
-                .endpoint_url(server.url())
-                .retry_config(RetryConfig::disabled())
-                .build(),
-        );
-        let storage = BackupStorage::new(environment, Arc::new(client));
-        let _read = server
-            .mock("GET", format!("/{bucket}/{id}/metadata").as_str())
-            .match_query(Matcher::Any)
-            .with_header("etag", "\"original\"")
-            .with_body(serde_json::to_vec(&metadata).unwrap())
-            .create_async()
-            .await;
-        let _list = server
-            .mock("GET", Matcher::Regex(format!("^/{bucket}/?$")))
-            .match_query(Matcher::Any)
-            .with_body(format!(
-                "<ListBucketResult><IsTruncated>false</IsTruncated>\
-                 <Contents><Key>{id}/backups/archive_a</Key></Contents>\
-                 <Contents><Key>{id}/backups/archive_b</Key></Contents></ListBucketResult>"
-            ))
-            .create_async()
-            .await;
-        let _delete_metadata = server
-            .mock("POST", Matcher::Regex(format!("^/{bucket}/?$")))
-            .match_query(Matcher::Any)
-            .with_body(format!(
-                "<DeleteResult><Deleted><Key>{id}/metadata</Key></Deleted></DeleteResult>"
-            ))
-            .create_async()
-            .await;
-        let failed = server
-            .mock("DELETE", format!("/{bucket}/{id}/backup").as_str())
-            .match_query(Matcher::Any)
-            .with_status(503)
-            .expect(1)
-            .create_async()
-            .await;
-        let remaining = server
-            .mock(
-                "DELETE",
-                Matcher::Regex(format!("^/{bucket}/{id}/backups/archive_[ab]$")),
-            )
-            .match_query(Matcher::Any)
-            .with_status(204)
-            .expect(2)
-            .create_async()
-            .await;
-
-        let result = storage.delete_backup(id).await;
-        assert!(
-            matches!(result, Err(BackupManagerError::DeleteObjectError(_))),
-            "{result:?}"
-        );
-        failed.assert_async().await;
-        remaining.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn deletion_includes_superseded_unpublished_and_legacy_archives() {
-        let (storage, client, environment) = storage().await;
-        let metadata = metadata();
-        storage
-            .create(b"old".to_vec().into(), &metadata)
-            .await
-            .unwrap();
-        storage
-            .update_backup(
-                &metadata.id,
-                b"new".to_vec().into(),
-                "01".repeat(32),
-                "02".repeat(32),
-            )
-            .await
-            .unwrap();
-        for key in [
-            format!("{}/backup", metadata.id),
-            format!("{}/backups/unpublished", metadata.id),
-        ] {
-            client
-                .put_object()
-                .bucket(environment.s3_bucket())
-                .key(key)
-                .body(b"leftover".to_vec().into())
-                .send()
-                .await
-                .unwrap();
-        }
-        storage.delete_backup(&metadata.id).await.unwrap();
-        let remaining = client
-            .list_objects_v2()
-            .bucket(environment.s3_bucket())
-            .prefix(format!("{}/", metadata.id))
-            .send()
-            .await
-            .unwrap();
-        assert!(remaining.contents().is_empty());
     }
 }

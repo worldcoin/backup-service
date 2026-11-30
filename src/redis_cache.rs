@@ -4,15 +4,8 @@ use base64::Engine;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncTypedCommands, ExistenceCheck, RedisError, Script, SetExpiry, SetOptions};
 use sha2::{Digest, Sha256};
-use std::future::Future;
 use std::time::Duration;
-use tokio::time::Instant;
 use types::OidcProvider;
-
-pub const BACKUP_LOCK_PREFIX: &str = "backup_account:";
-/// Outlives the 25-second work deadline, so storage calls still in flight when a request is cut
-/// off finish before another request can take the account.
-const BACKUP_LOCK_TTL_SECS: u64 = 40;
 
 /// The `RedisCacheManager` introduces a simple and generic cache layer on top of `Redis`.
 ///
@@ -80,25 +73,6 @@ impl RedisCacheManager {
             .await?;
 
         Ok(token)
-    }
-
-    /// Returns the backup ID of a sync factor token without marking it used, so the caller can
-    /// lock that account before [`Self::use_sync_factor_token`] consumes the token.
-    ///
-    /// # Errors
-    /// Returns an error for missing, used, malformed tokens or Redis failures.
-    pub async fn peek_sync_factor_token(&self, token: &str) -> Result<String, RedisCacheError> {
-        let mut redis = self.redis.clone();
-        let data: Option<Vec<u8>> = redis::cmd("GET")
-            .arg(hash_token(SYNC_FACTOR_TOKEN_PREFIX, token))
-            .query_async(&mut redis)
-            .await?;
-        let data = data.ok_or(RedisCacheError::TokenNotFound)?;
-        let token = SyncFactorTokenData::from_bytes(&data)?;
-        if token.is_used {
-            return Err(RedisCacheError::AlreadyUsed);
-        }
-        Ok(token.backup_id)
     }
 
     /// Verifies the token and returns the backup ID, unless it was already used.
@@ -185,8 +159,7 @@ impl RedisCacheManager {
             return Err(RedisCacheError::TokenNotFound);
         }
 
-        // A zero byte, not the digit "0": `peek_sync_factor_token` reads any other value as used.
-        redis.setrange(&token_hash, 0, &[0_u8]).await?;
+        redis.setrange(&token_hash, 0, 0).await?;
         Ok(())
     }
 
@@ -280,20 +253,6 @@ impl RedisCacheManager {
             ttl_seconds.unwrap_or(self.default_ttl.as_secs()),
         )
         .await
-    }
-
-    /// Locks all reads of archive bytes and mutations for one backup account.
-    ///
-    /// # Errors
-    /// Returns `Locked` if another operation owns the account, or a Redis connection error.
-    pub async fn lock_backup(&self, backup_id: &str) -> Result<RedisLockGuard, RedisCacheError> {
-        self.try_acquire_lock_guard(BACKUP_LOCK_PREFIX, backup_id, Some(BACKUP_LOCK_TTL_SECS))
-            .await
-            .inspect_err(|error| {
-                if matches!(error, RedisCacheError::Locked) {
-                    metrics::counter!("backup_account_lock_conflicts_total").increment(1);
-                }
-            })
     }
 
     pub async fn is_ready(&self) -> bool {
@@ -394,22 +353,15 @@ pub struct RedisLockGuard {
     identifier: String,
     owner_token: String,
     released: bool,
-    deadline: Instant,
 }
 
 impl RedisLockGuard {
-    pub fn limit_deadline(&mut self, deadline: Instant) {
-        self.deadline = self.deadline.min(deadline);
-    }
-
     async fn new_from_manager(
         manager: &RedisCacheManager,
         prefix: String,
         identifier: String,
         ttl_seconds: u64,
     ) -> Result<Self, RedisCacheError> {
-        // Finish before the HTTP timeout and leave time for cancelled storage calls to settle.
-        let deadline = Instant::now() + Duration::from_secs(ttl_seconds.min(25));
         let mut redis = manager.redis.clone();
 
         let lock_options = SetOptions::default()
@@ -438,72 +390,7 @@ impl RedisLockGuard {
             identifier,
             owner_token,
             released: false,
-            deadline,
         })
-    }
-
-    /// Runs `operation` only while this request still holds the lock.
-    ///
-    /// The Redis key expires after its TTL whether or not the request is done, and another
-    /// request can then take the account. Before starting, `run` checks that the key still holds
-    /// this guard's owner token and that the work deadline, which ends before the TTL, has not
-    /// passed. It cancels `operation` if the deadline passes while it runs.
-    ///
-    /// # Errors
-    /// Returns `Locked` if the lock was released, taken by another request, or the deadline passed.
-    pub fn run<T, E, F>(
-        &self,
-        operation: F,
-    ) -> impl Future<Output = Result<T, E>> + use<'_, T, E, F>
-    where
-        E: From<RedisCacheError>,
-        F: Future<Output = Result<T, E>>,
-    {
-        let operation = Box::pin(operation);
-        async move {
-            let guarded = async {
-                if self.released || Instant::now() >= self.deadline {
-                    return Err(RedisCacheError::Locked.into());
-                }
-                let mut redis = self.redis.clone();
-                let owner: Option<String> = redis
-                    .get(self.as_key())
-                    .await
-                    .map_err(RedisCacheError::from)?;
-                if owner.as_deref() != Some(self.owner_token.as_str()) {
-                    return Err(RedisCacheError::Locked.into());
-                }
-                operation.await
-            };
-            tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(self.deadline) => Err(RedisCacheError::Locked.into()),
-                result = guarded => result,
-            }
-        }
-    }
-
-    /// [`Self::run`], then releases the lock whether or not `operation` succeeded.
-    ///
-    /// # Errors
-    /// Same as [`Self::run`].
-    pub fn run_and_release<T, E, F>(mut self, operation: F) -> impl Future<Output = Result<T, E>>
-    where
-        E: From<RedisCacheError>,
-        F: Future<Output = Result<T, E>>,
-    {
-        let operation = Box::pin(operation);
-        async move {
-            let result = self.run(operation).await;
-            if let Err(error) = self.release().await {
-                tracing::warn!(
-                    message = "Failed to release lock",
-                    key = self.as_key(),
-                    ?error
-                );
-            }
-            result
-        }
     }
 
     /// Explicitly releases the lock. Safe to call multiple times.
@@ -558,112 +445,6 @@ impl Drop for RedisLockGuard {
 mod tests {
     use super::*;
     use std::time::Duration;
-
-    #[tokio::test]
-    async fn expired_guard_does_not_start_work_or_release_another_owner() {
-        let environment = Environment::development(None);
-        let cache = RedisCacheManager::new(environment, Duration::from_mins(1))
-            .await
-            .unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut guard = cache.lock_backup(&id).await.unwrap();
-        guard.deadline = Instant::now();
-        let result: Result<(), RedisCacheError> =
-            guard.run(async { panic!("stale work ran") }).await;
-        assert!(matches!(result, Err(RedisCacheError::Locked)));
-
-        guard.deadline = Instant::now() + Duration::from_secs(25);
-        let mut redis = cache.redis.clone();
-        redis.set(guard.as_key(), "another-owner").await.unwrap();
-        let result: Result<(), RedisCacheError> =
-            guard.run(async { panic!("stale work ran") }).await;
-        assert!(matches!(result, Err(RedisCacheError::Locked)));
-        guard.release().await.unwrap();
-        assert_eq!(
-            redis.get(guard.as_key()).await.unwrap().as_deref(),
-            Some("another-owner")
-        );
-        redis.del(guard.as_key()).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn lease_deadline_cancels_pending_work() {
-        let environment = Environment::development(None);
-        let cache = RedisCacheManager::new(environment, Duration::from_mins(1))
-            .await
-            .unwrap();
-        let mut guard = cache
-            .lock_backup(&uuid::Uuid::new_v4().to_string())
-            .await
-            .unwrap();
-        guard.deadline = Instant::now() + Duration::from_millis(50);
-        let result: Result<(), RedisCacheError> = guard.run(std::future::pending()).await;
-        assert!(matches!(result, Err(RedisCacheError::Locked)));
-        guard.release().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn run_and_release_frees_the_lock_after_errors_and_deadlines() {
-        let environment = Environment::development(None);
-        let cache = RedisCacheManager::new(environment, Duration::from_mins(1))
-            .await
-            .unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut redis = cache.redis.clone();
-
-        let guard = cache.lock_backup(&id).await.unwrap();
-        let key = guard.as_key();
-        let result: Result<(), RedisCacheError> = guard
-            .run_and_release(async { Err(RedisCacheError::TokenNotFound) })
-            .await;
-        assert!(matches!(result, Err(RedisCacheError::TokenNotFound)));
-        assert!(redis.get(&key).await.unwrap().is_none());
-
-        let mut guard = cache.lock_backup(&id).await.unwrap();
-        guard.deadline = Instant::now() + Duration::from_millis(50);
-        let result: Result<(), RedisCacheError> =
-            guard.run_and_release(std::future::pending()).await;
-        assert!(matches!(result, Err(RedisCacheError::Locked)));
-        assert!(redis.get(&key).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn released_token_is_unused_for_peek_and_use() {
-        let environment = Environment::development(None);
-        let cache = RedisCacheManager::new(environment, Duration::from_mins(1))
-            .await
-            .unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let token = cache.create_sync_factor_token(id.clone()).await.unwrap();
-        cache.use_sync_factor_token(token.clone()).await.unwrap();
-        cache.unuse_sync_factor_token(token.clone()).await.unwrap();
-
-        assert_eq!(cache.peek_sync_factor_token(&token).await.unwrap(), id);
-        assert_eq!(cache.use_sync_factor_token(token).await.unwrap(), id);
-    }
-
-    #[tokio::test]
-    async fn enrollment_lookup_preserves_token_and_rejects_used_tokens() {
-        let environment = Environment::development(None);
-        let cache = RedisCacheManager::new(environment, Duration::from_mins(1))
-            .await
-            .unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let token = cache.create_sync_factor_token(id.clone()).await.unwrap();
-        assert_eq!(cache.peek_sync_factor_token(&token).await.unwrap(), id);
-        assert_eq!(
-            cache.use_sync_factor_token(token.clone()).await.unwrap(),
-            id
-        );
-        assert!(matches!(
-            cache.peek_sync_factor_token(&token).await,
-            Err(RedisCacheError::AlreadyUsed)
-        ));
-        assert!(matches!(
-            cache.peek_sync_factor_token("missing").await,
-            Err(RedisCacheError::TokenNotFound)
-        ));
-    }
 
     #[tokio::test]
     async fn test_create_and_use_token() {

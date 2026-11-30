@@ -18,12 +18,7 @@ pub async fn handler(
     request: Json<DeleteBackupRequest>,
 ) -> Result<StatusCode, ErrorResponse> {
     // Step 1: Auth. Verify the solved challenge
-    let AuthenticationResult {
-        backup_id,
-        backup_metadata,
-        account_lock,
-        ..
-    } = auth_handler
+    let AuthenticationResult { backup_id, .. } = auth_handler
         .verify(
             &request.authorization,
             FactorScope::Sync,
@@ -34,17 +29,17 @@ pub async fn handler(
 
     let span = tracing::info_span!("delete_backup", backup_id = %backup_id);
 
-    account_lock
-        .run_and_release(async move {
-            let lookup_deletion = factor_lookup.prepare_deletion(&backup_metadata).await?;
-            // Step 2: Delete the backup and the metadata
-            backup_storage.delete_backup(&backup_id).await?;
+    async move {
+        // Step 2: Delete the backup and the metadata
+        backup_storage.delete_backup(&backup_id).await?;
 
-            // Step 3: Delete all factors from `FactorLookup`
-            factor_lookup.delete_captured(lookup_deletion).await?;
+        // Step 3: Delete all factors from `FactorLookup`
+        factor_lookup
+            .delete_all_by_backup_id(backup_id.clone())
+            .await?;
 
-            Ok(StatusCode::NO_CONTENT)
-        })
-        .instrument(span)
-        .await
+        Ok(StatusCode::NO_CONTENT)
+    }
+    .instrument(span)
+    .await
 }

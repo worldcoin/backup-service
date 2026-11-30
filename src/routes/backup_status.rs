@@ -13,7 +13,6 @@ pub async fn handler(
     Extension(backup_storage): Extension<Arc<BackupStorage>>,
     Json(request): Json<BackupStatusRequest>,
 ) -> Result<Json<BackupStatusResponse>, ErrorResponse> {
-    // No account lock: this route only reads metadata.
     let metadata = backup_storage
         .get_metadata_by_backup_id(&request.backup_id)
         .await?;

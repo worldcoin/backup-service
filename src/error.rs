@@ -295,21 +295,12 @@ impl From<BackupManagerError> for ErrorResponse {
     fn from(err: BackupManagerError) -> Self {
         match &err {
             BackupManagerError::PutObjectError(_)
-            | BackupManagerError::ListObjectsError(_)
             | BackupManagerError::SerdeJsonError(_)
             | BackupManagerError::GetObjectError(_)
             | BackupManagerError::ByteStreamError(_)
-            | BackupManagerError::DeleteObjectError(_)
-            | BackupManagerError::DeleteObjectsError(_)
-            | BackupManagerError::DeletionRejected(_)
-            | BackupManagerError::BuildRequestError(_)
-            | BackupManagerError::AccountLock(RedisCacheError::RedisError(_)) => {
+            | BackupManagerError::DeleteObjectError(_) => {
                 tracing::error!(message = "Backup Manager Error", error = ?err);
                 ErrorResponse::internal_server_error()
-            }
-            BackupManagerError::AccountLock(_) => {
-                tracing::info!(message = "Account lock lost before archive read", error = ?err);
-                ErrorResponse::locked()
             }
             BackupManagerError::SyncFactorMustBeKeypair => {
                 tracing::info!(message = "Sync factor must be a keypair", error = ?err);
@@ -409,8 +400,7 @@ impl From<FactorLookupError> for ErrorResponse {
             | FactorLookupError::DynamoDbBatchGetError(_)
             | FactorLookupError::InvalidBatchRequest(_)
             | FactorLookupError::IncompleteBatchRead
-            | FactorLookupError::ParseBackupIdError
-            | FactorLookupError::InvalidDeletionRecord => {
+            | FactorLookupError::ParseBackupIdError => {
                 tracing::info!(message = "Factor lookup error", error = ?err);
                 ErrorResponse::internal_server_error()
             }
