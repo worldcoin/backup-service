@@ -184,7 +184,7 @@ impl BackupStorage {
     /// # Errors
     /// * `BackupManagerError::BackupChangedDuringRead` - if a sync or deletion removed the archive
     ///   after `metadata` was read. Reading again finds the current state.
-    /// * If the metadata cannot be deserialized from JSON, `BackupManagerError::SerdeJsonError` is returned.
+    /// * `BackupManagerError::SerdeJsonError` - if the re-read metadata cannot be deserialized.
     /// * If the backup cannot be downloaded from S3, `BackupManagerError::GetObjectError` is returned.
     /// * If the backup cannot be converted to bytes, `BackupManagerError::ByteStreamError` is returned.
     pub async fn get_backup_by_metadata(
