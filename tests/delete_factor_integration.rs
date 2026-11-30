@@ -12,12 +12,60 @@ use aws_sdk_s3::Client as S3Client;
 use axum::http::StatusCode;
 use backup_service::environment::Environment;
 use backup_service::factor_lookup::{FactorToLookup, ReadConsistency};
+use backup_service::redis_cache::RedisCacheManager;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures::future;
 use http_body_util::BodyExt;
 use serde_json::json;
 use types::FactorScope;
+
+/// Deleting a main factor while another request holds the backup lock returns 423.
+#[tokio::test]
+async fn test_delete_main_factor_while_the_backup_is_locked() {
+    let (_, response, sync_secret_key) =
+        create_test_backup_with_sync_keypair(b"INITIAL BACKUP").await;
+    let create_response = common::parse_response_body(response).await;
+    let backup_id = create_response["backupMetadata"]["id"].as_str().unwrap();
+    let metadata = verify_s3_metadata_exists(backup_id).await;
+    let factor_id = metadata["factors"][0]["id"].as_str().unwrap().to_string();
+    let challenge_response = common::parse_response_body(
+        common::send_post_request(
+            "/v1/delete-factor/challenge/keypair",
+            json!({ "factorId": factor_id }),
+        )
+        .await,
+    )
+    .await;
+    let environment = Environment::development(None);
+    let cache = RedisCacheManager::new(environment, environment.cache_default_ttl())
+        .await
+        .unwrap();
+
+    let mut lock = cache.lock_backup(backup_id).await.unwrap();
+    let response = common::send_post_request_with_bypass_attestation_token(
+        "/v1/delete-factor",
+        json!({
+            "authorization": {
+                "kind": "EC_KEYPAIR",
+                "publicKey": STANDARD.encode(sync_secret_key.public_key().to_sec1_bytes()),
+                "signature": sign_keypair_challenge(
+                    &sync_secret_key,
+                    challenge_response["challenge"].as_str().unwrap(),
+                ),
+            },
+            "challengeToken": challenge_response["token"],
+            "factorId": factor_id,
+            "scope": "MAIN",
+        }),
+        None,
+    )
+    .await;
+    lock.release().await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::LOCKED);
+    verify_s3_metadata_exists(backup_id).await;
+}
 
 /// Happy path - delete the last `Main` factor with a sync keypair.
 /// Deleting the last factor also deletes the backup.
@@ -130,6 +178,14 @@ async fn test_delete_last_factor_happy_path() {
         }
         _ => panic!("Expected NoSuchKey error"),
     }
+    let remaining = s3_client
+        .list_objects_v2()
+        .bucket(bucket_name)
+        .prefix(format!("{backup_id}/"))
+        .send()
+        .await
+        .unwrap();
+    assert!(remaining.contents().is_empty());
 
     // Verify all factors (including sync factors) were deleted from DynamoDB
     assert!(factor_lookup

@@ -171,11 +171,11 @@ async fn authenticate_existing_passkey(
         .await?
         .ok_or(AuthError::BackupUntraceable)?
         .backup_id;
-    let backup = storage
-        .get_by_backup_id(&id)
+    let (metadata, _) = storage
+        .get_metadata_by_backup_id(&id)
         .await?
         .ok_or(AuthError::BackupMissing)?;
-    verify_existing_activity(&backup.metadata, &credential, activity)?;
+    verify_existing_activity(&metadata, &credential, activity)?;
     let activity: serde_json::Value = serde_json::from_str(activity).map_err(|error| {
         tracing::info!(message = "Invalid Turnkey activity JSON", ?error);
         ErrorResponse::bad_request(

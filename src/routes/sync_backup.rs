@@ -15,11 +15,6 @@ use types::{
     MULTIPART_PAYLOAD_FIELD,
 };
 
-const SYNC_BACKUP_LOCK_KEY: &str = "sync_backup_lock:";
-const SYNC_BACKUP_LOCK_TTL: u64 = 120; // 2 minutes (normally timeout shouldn't be hit, it's a fallback in case the lock is not released)
-
-// Lock guard is now provided by the redis_cache module
-
 pub async fn handler(
     Extension(environment): Extension<Environment>,
     Extension(backup_storage): Extension<Arc<BackupStorage>>,
@@ -90,13 +85,7 @@ pub async fn handler(
     );
     async move {
         // Step 3: Acquire a lock on the backup to prevent concurrent updates
-        let mut lock_guard = redis_cache_manager
-            .try_acquire_lock_guard(
-                SYNC_BACKUP_LOCK_KEY,
-                backup_id.clone(),
-                Some(SYNC_BACKUP_LOCK_TTL),
-            )
-            .await?;
+        let mut lock_guard = redis_cache_manager.lock_backup(&backup_id).await?;
 
         // Step 4: Update the backup with the new backup file
         let update_result = backup_storage
@@ -108,7 +97,9 @@ pub async fn handler(
             )
             .await;
 
-        let _ = lock_guard.release().await; // explicitly releasing the lock is more reliable
+        if let Err(error) = lock_guard.release().await {
+            tracing::warn!(message = "Failed to release backup lock", ?error);
+        }
 
         if let Err(e) = update_result {
             return Err(e.into());
