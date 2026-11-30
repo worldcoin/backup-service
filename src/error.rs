@@ -298,11 +298,7 @@ impl From<BackupManagerError> for ErrorResponse {
             | BackupManagerError::SerdeJsonError(_)
             | BackupManagerError::GetObjectError(_)
             | BackupManagerError::ByteStreamError(_)
-            | BackupManagerError::DeleteObjectError(_)
-            | BackupManagerError::ListObjectsError(_)
-            | BackupManagerError::DeleteObjectsError(_)
-            | BackupManagerError::ArchiveDeletionRejected { .. }
-            | BackupManagerError::BuildRequestError(_) => {
+            | BackupManagerError::DeleteObjectError(_) => {
                 tracing::error!(message = "Backup Manager Error", error = ?err);
                 ErrorResponse::internal_server_error()
             }
@@ -533,10 +529,18 @@ impl From<RedisCacheError> for ErrorResponse {
 
 #[cfg(test)]
 mod tests {
+    use crate::backup_storage::BackupManagerError;
     use crate::challenge_manager::ChallengeManagerError;
     use crate::error::ErrorResponse;
     use http::StatusCode;
     use types::ErrorCode;
+
+    #[test]
+    fn a_backup_changed_during_read_asks_the_client_to_retry() {
+        let response = ErrorResponse::from(BackupManagerError::BackupChangedDuringRead);
+        assert_eq!(response.status, StatusCode::LOCKED);
+        assert_eq!(response.code(), &ErrorCode::ConflictingLock);
+    }
 
     #[test]
     fn unsupported_authorization_is_a_client_error() {

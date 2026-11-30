@@ -10,9 +10,10 @@ use types::OidcProvider;
 /// Still named after sync, its first user, so pods on the previous release share it while a deploy
 /// rolls out.
 const BACKUP_LOCK_PREFIX: &str = "sync_backup_lock:";
-/// Longer than the 30-second request timeout, so the lock cannot expire under a running request.
-/// It only runs out on its own when a pod dies while holding it.
+/// Outlives the request timeout, so the lock cannot expire under a running request. It only runs
+/// out on its own when a pod dies while holding it.
 const BACKUP_LOCK_TTL_SECS: u64 = 40;
+const _: () = assert!(BACKUP_LOCK_TTL_SECS > crate::server::REQUEST_TIMEOUT.as_secs());
 
 /// The `RedisCacheManager` introduces a simple and generic cache layer on top of `Redis`.
 ///

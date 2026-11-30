@@ -8,6 +8,7 @@ use crate::common::{
 use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
 use backup_service::environment::Environment;
+use backup_service::redis_cache::RedisCacheManager;
 use backup_service_test_utils::{
     get_mock_passkey_client, make_credential_from_passkey_challenge, MockOidcProvider,
     MockOidcServer,
@@ -1135,6 +1136,50 @@ async fn test_no_race_conditions_on_concurrent_backup_account_id() {
         num_concurrent_requests - 1,
         error_count
     );
+}
+
+/// Create takes the same lock as reset and deletion, which free a backup ID for reuse.
+#[tokio::test]
+async fn test_create_backup_while_the_backup_is_locked() {
+    let backup_account = BackupAccount::generate();
+    let mut passkey_client = get_mock_passkey_client();
+    let challenge_response = get_passkey_challenge().await;
+    let (proof_token, proof_signature) = backup_account.proof(&challenge_response);
+    let credential =
+        make_credential_from_passkey_challenge(&mut passkey_client, &challenge_response).await;
+    let (sync_factor, sync_challenge_token, _) = make_sync_factor().await;
+    let environment = Environment::development(None);
+    let cache = RedisCacheManager::new(environment, environment.cache_default_ttl())
+        .await
+        .unwrap();
+
+    let mut lock = cache.lock_backup(&backup_account.id).await.unwrap();
+    let response = send_post_request_with_multipart(
+        "/v1/create",
+        json!({
+            "authorization": {
+                "kind": "PASSKEY",
+                "credential": credential,
+            },
+            "challengeToken": challenge_response["token"],
+            "initialEncryptionKey": {
+                "kind": "PRF",
+                "encryptedKey": "ENCRYPTED_KEY",
+            },
+            "initialSyncFactor": sync_factor,
+            "initialSyncChallengeToken": sync_challenge_token,
+            "manifestHash": hex::encode([1u8; 32]),
+            "backupAccountId": backup_account.id,
+            "backupAccountChallengeToken": proof_token,
+            "backupAccountSignature": proof_signature,
+        }),
+        Bytes::from(b"TEST FILE".as_slice()),
+        None,
+    )
+    .await;
+    lock.release().await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::LOCKED);
 }
 
 /// Ensures the multipart parsing error is propagated

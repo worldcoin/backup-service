@@ -194,7 +194,7 @@ pub async fn handler(
         .lock_backup(&request.backup_account_id)
         .await?;
 
-    // Step 6: Burn the Backup Account challenge token. Done inside the create lock so the same
+    // Step 6: Burn the Backup Account challenge token. Done inside the backup lock so the same
     // proof cannot be spent twice concurrently, and before any mutation: a create that fails past
     // this point needs a fresh challenge.
     if let Some(token) = backup_account_proof_token {
