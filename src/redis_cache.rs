@@ -10,6 +10,9 @@ use tokio::time::Instant;
 use types::OidcProvider;
 
 pub const BACKUP_LOCK_PREFIX: &str = "backup_account:";
+/// Outlives the 25-second work deadline, so storage calls still in flight when a request is cut
+/// off finish before another request can take the account.
+const BACKUP_LOCK_TTL_SECS: u64 = 40;
 
 /// The `RedisCacheManager` introduces a simple and generic cache layer on top of `Redis`.
 ///
@@ -79,11 +82,12 @@ impl RedisCacheManager {
         Ok(token)
     }
 
-    /// Resolves an unused enrollment token without consuming it.
+    /// Returns the backup ID of a sync factor token without marking it used, so the caller can
+    /// lock that account before [`Self::use_sync_factor_token`] consumes the token.
     ///
     /// # Errors
     /// Returns an error for missing, used, malformed tokens or Redis failures.
-    pub async fn sync_factor_backup_id(&self, token: &str) -> Result<String, RedisCacheError> {
+    pub async fn peek_sync_factor_token(&self, token: &str) -> Result<String, RedisCacheError> {
         let mut redis = self.redis.clone();
         let data: Option<Vec<u8>> = redis::cmd("GET")
             .arg(hash_token(SYNC_FACTOR_TOKEN_PREFIX, token))
@@ -181,6 +185,7 @@ impl RedisCacheManager {
             return Err(RedisCacheError::TokenNotFound);
         }
 
+        // A zero byte, not the digit "0": `peek_sync_factor_token` reads any other value as used.
         redis.setrange(&token_hash, 0, &[0_u8]).await?;
         Ok(())
     }
@@ -282,8 +287,13 @@ impl RedisCacheManager {
     /// # Errors
     /// Returns `Locked` if another operation owns the account, or a Redis connection error.
     pub async fn lock_backup(&self, backup_id: &str) -> Result<RedisLockGuard, RedisCacheError> {
-        self.try_acquire_lock_guard(BACKUP_LOCK_PREFIX, backup_id, Some(120))
+        self.try_acquire_lock_guard(BACKUP_LOCK_PREFIX, backup_id, Some(BACKUP_LOCK_TTL_SECS))
             .await
+            .inspect_err(|error| {
+                if matches!(error, RedisCacheError::Locked) {
+                    metrics::counter!("backup_account_lock_conflicts_total").increment(1);
+                }
+            })
     }
 
     pub async fn is_ready(&self) -> bool {
@@ -432,10 +442,15 @@ impl RedisLockGuard {
         })
     }
 
-    /// Runs an operation within this lease, refusing stale or released ownership.
+    /// Runs `operation` only while this request still holds the lock.
+    ///
+    /// The Redis key expires after its TTL whether or not the request is done, and another
+    /// request can then take the account. Before starting, `run` checks that the key still holds
+    /// this guard's owner token and that the work deadline, which ends before the TTL, has not
+    /// passed. It cancels `operation` if the deadline passes while it runs.
     ///
     /// # Errors
-    /// Returns `Locked` if ownership is lost or the operation exceeds its deadline.
+    /// Returns `Locked` if the lock was released, taken by another request, or the deadline passed.
     pub fn run<T, E, F>(
         &self,
         operation: F,
@@ -468,10 +483,10 @@ impl RedisLockGuard {
         }
     }
 
-    /// Runs an operation within this lease, then releases the lock.
+    /// [`Self::run`], then releases the lock whether or not `operation` succeeded.
     ///
     /// # Errors
-    /// Returns `Locked` if ownership is lost or the operation exceeds its deadline.
+    /// Same as [`Self::run`].
     pub fn run_and_release<T, E, F>(mut self, operation: F) -> impl Future<Output = Result<T, E>>
     where
         E: From<RedisCacheError>,
@@ -613,6 +628,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn released_token_is_unused_for_peek_and_use() {
+        let environment = Environment::development(None);
+        let cache = RedisCacheManager::new(environment, Duration::from_mins(1))
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let token = cache.create_sync_factor_token(id.clone()).await.unwrap();
+        cache.use_sync_factor_token(token.clone()).await.unwrap();
+        cache.unuse_sync_factor_token(token.clone()).await.unwrap();
+
+        assert_eq!(cache.peek_sync_factor_token(&token).await.unwrap(), id);
+        assert_eq!(cache.use_sync_factor_token(token).await.unwrap(), id);
+    }
+
+    #[tokio::test]
     async fn enrollment_lookup_preserves_token_and_rejects_used_tokens() {
         let environment = Environment::development(None);
         let cache = RedisCacheManager::new(environment, Duration::from_mins(1))
@@ -620,17 +650,17 @@ mod tests {
             .unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         let token = cache.create_sync_factor_token(id.clone()).await.unwrap();
-        assert_eq!(cache.sync_factor_backup_id(&token).await.unwrap(), id);
+        assert_eq!(cache.peek_sync_factor_token(&token).await.unwrap(), id);
         assert_eq!(
             cache.use_sync_factor_token(token.clone()).await.unwrap(),
             id
         );
         assert!(matches!(
-            cache.sync_factor_backup_id(&token).await,
+            cache.peek_sync_factor_token(&token).await,
             Err(RedisCacheError::AlreadyUsed)
         ));
         assert!(matches!(
-            cache.sync_factor_backup_id("missing").await,
+            cache.peek_sync_factor_token("missing").await,
             Err(RedisCacheError::TokenNotFound)
         ));
     }

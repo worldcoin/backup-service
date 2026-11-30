@@ -23,7 +23,7 @@ pub async fn handler(
     request: Json<AddSyncFactorRequest>,
 ) -> Result<Json<AddSyncFactorResponse>, ErrorResponse> {
     let backup_id = redis_cache_manager
-        .sync_factor_backup_id(&request.sync_factor_token)
+        .peek_sync_factor_token(&request.sync_factor_token)
         .await?;
     let account_lock = redis_cache_manager.lock_backup(&backup_id).await?;
     account_lock

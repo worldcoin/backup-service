@@ -5,9 +5,9 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Router;
-use backup_service::backup_storage::BackupStorage;
+use backup_service::backup_storage::{BackupManagerError, BackupStorage};
 use backup_service::environment::Environment;
-use backup_service::redis_cache::RedisCacheManager;
+use backup_service::redis_cache::{RedisCacheError, RedisCacheManager};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use http::Request;
@@ -124,7 +124,7 @@ async fn account_lock_blocks_read_sync_delete_and_enrollment_without_burning_tok
             .status(),
         StatusCode::LOCKED
     );
-    assert_eq!(cache.sync_factor_backup_id(&token).await.unwrap(), id);
+    assert_eq!(cache.peek_sync_factor_token(&token).await.unwrap(), id);
     lock.release().await.unwrap();
 
     let response = common::send_post_request_with_bypass_attestation_token(
@@ -162,6 +162,78 @@ async fn account_lock_blocks_read_sync_delete_and_enrollment_without_burning_tok
             .await
             .status(),
         StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn metadata_reads_ignore_the_account_lock() {
+    let ((_, main_key), response, sync_key) =
+        common::create_test_backup_with_sync_keypair(b"old").await;
+    let id = json_body(response).await["backupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let environment = Environment::development(None);
+    let cache = RedisCacheManager::new(environment, environment.cache_default_ttl())
+        .await
+        .unwrap();
+    let mut lock = cache.lock_backup(&id).await.unwrap();
+
+    let metadata = authorization("/v1/retrieve-metadata/challenge/keypair", &sync_key).await;
+    let response = common::send_post_request("/v1/retrieve-metadata", metadata.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["id"], id);
+    let replay = common::send_post_request("/v1/retrieve-metadata", metadata).await;
+    assert_eq!(json_body(replay).await["error"]["code"], "already_used");
+
+    let verify = authorization("/v1/verify-factor/challenge/keypair", &main_key).await;
+    let response =
+        common::send_post_request_with_bypass_attestation_token("/v1/verify-factor", verify, None)
+            .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["backupId"], id);
+
+    let mut sync = authorization("/v1/sync/challenge/keypair", &sync_key).await;
+    sync["currentManifestHash"] = json!("01".repeat(32));
+    sync["newManifestHash"] = json!("02".repeat(32));
+    let response = common::send_post_request_with_multipart(
+        "/v1/sync",
+        sync,
+        Bytes::from_static(b"new"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::LOCKED);
+    lock.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_read_refuses_a_released_lock() {
+    let (_, response, _) = common::create_test_backup_with_sync_keypair(b"old").await;
+    let id = json_body(response).await["backupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let environment = Environment::development(None);
+    let storage = BackupStorage::new(environment, Arc::new(common::get_test_s3_client().await));
+    let cache = RedisCacheManager::new(environment, environment.cache_default_ttl())
+        .await
+        .unwrap();
+    let (metadata, _) = storage
+        .get_metadata_by_backup_id(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut lock = cache.lock_backup(&id).await.unwrap();
+    lock.release().await.unwrap();
+
+    let result = storage.get_backup_by_metadata(&metadata, &lock).await;
+    assert!(
+        matches!(
+            result,
+            Err(BackupManagerError::AccountLock(RedisCacheError::Locked))
+        ),
+        "{result:?}"
     );
 }
 
@@ -215,15 +287,29 @@ async fn syncing_a_legacy_backup_deletes_its_old_ciphertext() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+    let cache = RedisCacheManager::new(environment, environment.cache_default_ttl())
+        .await
+        .unwrap();
+    let mut lock = cache.lock_backup(id).await.unwrap();
     assert!(storage
-        .get_backup_by_metadata(&metadata)
+        .get_backup_by_metadata(&metadata, &lock)
         .await
         .unwrap()
         .is_none());
+    let (current, _) = storage
+        .get_metadata_by_backup_id(id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        storage.get_by_backup_id(id).await.unwrap().unwrap().backup,
+        storage
+            .get_backup_by_metadata(&current, &lock)
+            .await
+            .unwrap()
+            .unwrap(),
         b"new"
     );
+    lock.release().await.unwrap();
 }
 
 #[tokio::test]
@@ -368,6 +454,58 @@ async fn deletion_waits_until_the_reader_has_fetched_all_ciphertext() {
         StatusCode::NO_CONTENT
     );
     read.assert_async().await;
+}
+
+#[tokio::test]
+async fn oidc_verify_factor_ignores_the_account_lock_and_consumes_the_nonce() {
+    let subject = uuid::Uuid::new_v4().to_string();
+    let backup = common::create_test_backup_with_oidc_account(&subject, b"old").await;
+    assert_eq!(backup.response.status(), StatusCode::OK);
+    let id = json_body(backup.response).await["backupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (public_key, secret) = common::generate_keypair();
+    let token = backup.oidc_server.generate_token(
+        &backup_service_test_utils::MockOidcProvider::Google,
+        Some(openidconnect::SubjectIdentifier::new(subject)),
+        &public_key,
+    );
+    let verify = || async {
+        let challenge = json_body(
+            common::send_post_request("/v1/verify-factor/challenge/keypair", json!({})).await,
+        )
+        .await;
+        let request = json!({
+            "authorization": {
+                "kind": "OIDC_ACCOUNT",
+                "oidcToken": { "kind": "GOOGLE", "token": token },
+                "publicKey": public_key,
+                "signature": common::sign_keypair_challenge(
+                    &secret, challenge["challenge"].as_str().unwrap()
+                ),
+            },
+            "challengeToken": challenge["token"],
+        });
+        common::send_post_request_with_bypass_attestation_token(
+            "/v1/verify-factor",
+            request,
+            Some(backup.environment),
+        )
+        .await
+    };
+    let cache = RedisCacheManager::new(backup.environment, backup.environment.cache_default_ttl())
+        .await
+        .unwrap();
+    let mut lock = cache.lock_backup(&id).await.unwrap();
+
+    let response = verify().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["backupId"], id);
+    let replay = verify().await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(replay).await["error"]["code"], "already_used");
+    lock.release().await.unwrap();
 }
 
 #[tokio::test]

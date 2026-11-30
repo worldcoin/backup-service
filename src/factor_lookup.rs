@@ -362,7 +362,7 @@ impl FactorLookup {
         Ok(keys)
     }
 
-    /// Captures factor records before unpublishing a backup, including recently committed factors.
+    /// Captures factor records before deleting a backup, including recently committed factors.
     ///
     /// # Errors
     /// Returns `DynamoDB` read errors or an error for malformed lookup records.

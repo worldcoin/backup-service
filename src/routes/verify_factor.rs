@@ -21,12 +21,9 @@ pub async fn handler(
     headers: HeaderMap,
     request: Json<VerifyFactorRequest>,
 ) -> Result<Json<VerifyFactorResponse>, ErrorResponse> {
-    let AuthenticationResult {
-        backup_id,
-        mut account_lock,
-        ..
-    } = auth_handler
-        .verify(
+    // No account lock: this route only reads metadata to check the factor.
+    let AuthenticationResult { backup_id, .. } = auth_handler
+        .verify_without_lock(
             &request.authorization,
             FactorScope::Main,
             ChallengeContext::VerifyFactor {},
@@ -41,7 +38,6 @@ pub async fn handler(
 
     let span = tracing::info_span!("verify_factor", backup_id = %backup_id, client_version = %client_version);
 
-    let _ = account_lock.release().await;
     async move { Ok(Json(VerifyFactorResponse { backup_id })) }
         .instrument(span)
         .await

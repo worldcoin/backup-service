@@ -54,23 +54,20 @@ pub async fn handler(
     let span = tracing::info_span!("retrieve_backup_from_challenge", backup_id = %backup_id, client_version = %client_version);
 
     async move {
-        let (backup, sync_factor_token) = account_lock
-            .run_and_release(async {
-                // Step 2: Fetch the backup from S3
-                let backup = backup_storage
-                    .get_backup_by_metadata(&backup_metadata)
-                    .await?;
-                let Some(backup) = backup else {
-                    tracing::error!(message = "No backup found for the verified backup ID.");
-                    return Err(ErrorResponse::internal_server_error());
-                };
+        // Step 2: Fetch the backup from S3 (the read checks the account lock itself)
+        let backup = backup_storage
+            .get_backup_by_metadata(&backup_metadata, &account_lock)
+            .await;
+        // The archive is in memory, and nothing below touches the account's storage.
+        drop(account_lock);
+        let Some(backup) = backup? else {
+            tracing::error!(message = "No backup found for the verified backup ID.");
+            return Err(ErrorResponse::internal_server_error());
+        };
 
-                // Step 3: Create a sync factor token so the user can add a new sync factor later
-                let sync_factor_token = redis_cache_manager
-                    .create_sync_factor_token(backup_metadata.id.clone())
-                    .await?;
-                Ok((backup, sync_factor_token))
-            })
+        // Step 3: Create a sync factor token so the user can add a new sync factor later
+        let sync_factor_token = redis_cache_manager
+            .create_sync_factor_token(backup_metadata.id.clone())
             .await?;
 
         // Step 4: Return the backup and metadata

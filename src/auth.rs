@@ -104,11 +104,31 @@ pub struct ValidationResult {
     pub factor_to_lookup: FactorToLookup,
 }
 
-pub struct AuthenticationResult {
+pub struct AuthenticationResult<Lock = RedisLockGuard> {
     pub backup_id: String,
     pub backup_metadata: BackupMetadata,
     pub oidc_session: Option<VerifiedOidcSession>,
-    pub account_lock: RedisLockGuard,
+    pub account_lock: Lock,
+}
+
+/// Authentication that ran without the account lock; see [`AuthHandler::verify_without_lock`].
+pub struct Unlocked;
+
+/// Takes the account lock, or not, before authentication reads metadata.
+trait AccountGuard: Sized {
+    async fn acquire(cache: &RedisCacheManager, backup_id: &str) -> Result<Self, AuthError>;
+}
+
+impl AccountGuard for RedisLockGuard {
+    async fn acquire(cache: &RedisCacheManager, backup_id: &str) -> Result<Self, AuthError> {
+        Ok(cache.lock_backup(backup_id).await?)
+    }
+}
+
+impl AccountGuard for Unlocked {
+    async fn acquire(_: &RedisCacheManager, _: &str) -> Result<Self, AuthError> {
+        Ok(Self)
+    }
 }
 
 /// Proof of OIDC authentication, consumed when validating the second factor in the same request.
@@ -194,11 +214,12 @@ impl AuthHandler {
     }
 
     /// Verifies a request is properly authenticated and authorized for the specific action being performed.
+    /// The returned account lock is held from the metadata read onwards.
     ///
     /// # Errors
     /// - Returns an error if the challenge token is not properly authorized (e.g. using a `FactorScope` not supported for the action).
     /// - Returns an error if the request is not properly authenticated (which depends on the `Authorization` type).
-    #[allow(clippy::too_many_lines)] // the code is properly split out into steps
+    /// - Returns `Locked` if another request holds the account lock.
     pub async fn verify(
         self,
         authorization: &Authorization,
@@ -206,6 +227,44 @@ impl AuthHandler {
         expected_challenge_context: ChallengeContext,
         challenge_token: String,
     ) -> Result<AuthenticationResult, AuthError> {
+        self.authenticate(
+            authorization,
+            expected_factor_scope,
+            expected_challenge_context,
+            challenge_token,
+        )
+        .await
+    }
+
+    /// Like [`Self::verify`], without the account lock. Only for routes that read nothing but
+    /// metadata, which needs no lock (see [`BackupStorage::get_metadata_by_backup_id`]). Routes
+    /// that read archives or write anything must use [`Self::verify`].
+    ///
+    /// # Errors
+    /// Same as [`Self::verify`], except it never returns `Locked`.
+    pub async fn verify_without_lock(
+        self,
+        authorization: &Authorization,
+        expected_factor_scope: FactorScope,
+        expected_challenge_context: ChallengeContext,
+        challenge_token: String,
+    ) -> Result<AuthenticationResult<Unlocked>, AuthError> {
+        self.authenticate(
+            authorization,
+            expected_factor_scope,
+            expected_challenge_context,
+            challenge_token,
+        )
+        .await
+    }
+
+    async fn authenticate<L: AccountGuard>(
+        self,
+        authorization: &Authorization,
+        expected_factor_scope: FactorScope,
+        expected_challenge_context: ChallengeContext,
+        challenge_token: String,
+    ) -> Result<AuthenticationResult<L>, AuthError> {
         // Step 1: Verify that the authorization type is supported
         // `ECKeyPair` is the only supported factor type for `Sync` scope, other factors are rejected.
         if expected_factor_scope == FactorScope::Sync {
@@ -236,7 +295,7 @@ impl AuthHandler {
         let mut oidc_session = None;
         let (backup_id, backup_metadata, account_lock) = match authorization {
             Authorization::Passkey { credential, .. } => {
-                self.validate_passkey_authentication(
+                self.validate_passkey_authentication::<L>(
                     credential,
                     &challenge_token_payload,
                     expected_factor_scope,
@@ -249,7 +308,7 @@ impl AuthHandler {
                 signature,
             } => {
                 let (backup_id, metadata, account_lock, session) = self
-                    .validate_oidc_authentication(
+                    .validate_oidc_authentication::<L>(
                         oidc_token,
                         public_key,
                         signature,
@@ -264,7 +323,7 @@ impl AuthHandler {
                 public_key,
                 signature,
             } => {
-                self.authenticate_ec_keypair(
+                self.authenticate_ec_keypair::<L>(
                     public_key,
                     signature,
                     &challenge_token_payload,
@@ -275,12 +334,10 @@ impl AuthHandler {
             _ => return Err(AuthError::InvalidAuthorizationType),
         };
 
-        // Step 5: Track the used challenge to prevent replay attacks
-        account_lock
-            .run(
-                self.redis_cache_manager
-                    .use_challenge_token(challenge_token),
-            )
+        // Step 5: Track the used challenge to prevent replay attacks. Done after taking the
+        // lock, so a request turned away with 423 can retry with the same challenge.
+        self.redis_cache_manager
+            .use_challenge_token(challenge_token)
             .await?;
 
         Ok(AuthenticationResult {
@@ -291,21 +348,16 @@ impl AuthHandler {
         })
     }
 
-    async fn locked_metadata(
+    async fn account_metadata<L: AccountGuard>(
         &self,
         backup_id: &str,
-    ) -> Result<(Option<BackupMetadata>, RedisLockGuard), AuthError> {
-        let account_lock = self.redis_cache_manager.lock_backup(backup_id).await?;
-        let metadata = account_lock
-            .run(async {
-                let metadata = self
-                    .backup_storage
-                    .get_metadata_by_backup_id(backup_id)
-                    .await?;
-                Ok::<_, AuthError>(metadata.map(|(metadata, _)| metadata))
-            })
-            .await?;
-        Ok((metadata, account_lock))
+    ) -> Result<(Option<BackupMetadata>, L), AuthError> {
+        let account_lock = L::acquire(&self.redis_cache_manager, backup_id).await?;
+        // No `RedisLockGuard::run` check for auth's own steps: the lock was taken just now, in
+        // this request, so it cannot have expired. Archive reads and writes check it later.
+        // Boxed so the S3 read is not inlined into every handler future (clippy::large_futures).
+        let metadata = Box::pin(self.backup_storage.get_metadata_by_backup_id(backup_id)).await?;
+        Ok((metadata.map(|(metadata, _)| metadata), account_lock))
     }
 
     /// Validates ownership of a new main or sync factor.
@@ -448,12 +500,12 @@ impl AuthHandler {
     /// To allow an action to be performed, we check:
     /// - The trusted challenge token we issued is properly signed by the passkey following the `WebAuthn` spec.
     /// - The passkey is in the backup factors (by matching the credential ID).
-    async fn validate_passkey_authentication(
+    async fn validate_passkey_authentication<L: AccountGuard>(
         &self,
         credential: &serde_json::Value,
         challenge_token_payload: &[u8],
         expected_factor_scope: FactorScope,
-    ) -> Result<(String, BackupMetadata, RedisLockGuard), AuthError> {
+    ) -> Result<(String, BackupMetadata, L), AuthError> {
         let passkey_state: DiscoverableAuthentication =
             serde_json::from_slice(challenge_token_payload).map_err(|err| {
                 AuthError::PasskeySerializationError {
@@ -482,7 +534,8 @@ impl AuthHandler {
             .ok_or(AuthError::BackupUntraceable)?
             .backup_id;
 
-        let (backup_metadata, account_lock) = self.locked_metadata(&not_verified_backup_id).await?;
+        let (backup_metadata, account_lock) =
+            self.account_metadata::<L>(&not_verified_backup_id).await?;
         let Some(backup_metadata) = backup_metadata else {
             self.delete_stale_factor_lookup(expected_factor_scope, &factor_to_lookup)
                 .await;
@@ -606,14 +659,14 @@ impl AuthHandler {
     /// - The nonce of the OIDC token is equal to the SHA256 hash of the ephemeral "OIDC Session Keypair".
     /// - The trusted challenge token we issued is properly signed by the private key of the ephemeral "OIDC Session Keypair".
     /// - The OIDC account is in the backup factors (by matching the subject and email address).
-    async fn validate_oidc_authentication(
+    async fn validate_oidc_authentication<L: AccountGuard>(
         &self,
         oidc_token: &OidcToken,
         public_key: &str,
         signature: &str,
         challenge_token_payload: &[u8],
         expected_factor_scope: FactorScope,
-    ) -> Result<(String, BackupMetadata, RedisLockGuard, VerifiedOidcSession), AuthError> {
+    ) -> Result<(String, BackupMetadata, L, VerifiedOidcSession), AuthError> {
         let claims = self
             .oidc_token_verifier
             .verify_claims(oidc_token, public_key.to_string())
@@ -637,7 +690,8 @@ impl AuthHandler {
             .ok_or(AuthError::BackupUntraceable)?
             .backup_id;
 
-        let (backup_metadata, account_lock) = self.locked_metadata(&not_verified_backup_id).await?;
+        let (backup_metadata, account_lock) =
+            self.account_metadata::<L>(&not_verified_backup_id).await?;
         let Some(backup_metadata) = backup_metadata else {
             self.delete_stale_factor_lookup(expected_factor_scope, &oidc_factor)
                 .await;
@@ -666,13 +720,9 @@ impl AuthHandler {
             return Err(AuthError::UnauthorizedFactor);
         }
 
-        account_lock
-            .run(async {
-                self.oidc_token_verifier
-                    .consume_nonce(oidc_token, &claims)
-                    .await?;
-                Ok::<_, AuthError>(())
-            })
+        // Consumed only once the lock is held, like the challenge in `authenticate`.
+        self.oidc_token_verifier
+            .consume_nonce(oidc_token, &claims)
             .await?;
 
         // At this point the backup is now authenticated and authorized.
@@ -713,13 +763,13 @@ impl AuthHandler {
     /// Validates an action is authenticated and authorized for an **existing** backup with an EC keypair.
     ///
     /// To allow an action to be performed, we check that the issued challenge is properly signed by the keypair authorized **in the user's backup**.
-    async fn authenticate_ec_keypair(
+    async fn authenticate_ec_keypair<L: AccountGuard>(
         &self,
         public_key: &str,
         signature: &str,
         challenge_token_payload: &[u8],
         expected_factor_scope: FactorScope,
-    ) -> Result<(String, BackupMetadata, RedisLockGuard), AuthError> {
+    ) -> Result<(String, BackupMetadata, L), AuthError> {
         verify_signature(public_key, signature, challenge_token_payload)?;
 
         let factor_to_lookup = FactorToLookup::from_ec_keypair(public_key.to_string());
@@ -737,7 +787,8 @@ impl AuthHandler {
             .await?
             .ok_or(AuthError::BackupUntraceable)?;
 
-        let (backup_metadata, account_lock) = self.locked_metadata(&not_verified_backup_id).await?;
+        let (backup_metadata, account_lock) =
+            self.account_metadata::<L>(&not_verified_backup_id).await?;
         let Some(backup_metadata) = backup_metadata else {
             self.delete_stale_factor_lookup(expected_factor_scope, &factor_to_lookup)
                 .await;

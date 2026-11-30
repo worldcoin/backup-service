@@ -302,9 +302,14 @@ impl From<BackupManagerError> for ErrorResponse {
             | BackupManagerError::DeleteObjectError(_)
             | BackupManagerError::DeleteObjectsError(_)
             | BackupManagerError::DeletionRejected(_)
-            | BackupManagerError::BuildRequestError(_) => {
+            | BackupManagerError::BuildRequestError(_)
+            | BackupManagerError::AccountLock(RedisCacheError::RedisError(_)) => {
                 tracing::error!(message = "Backup Manager Error", error = ?err);
                 ErrorResponse::internal_server_error()
+            }
+            BackupManagerError::AccountLock(_) => {
+                tracing::info!(message = "Account lock lost before archive read", error = ?err);
+                ErrorResponse::locked()
             }
             BackupManagerError::SyncFactorMustBeKeypair => {
                 tracing::info!(message = "Sync factor must be a keypair", error = ?err);

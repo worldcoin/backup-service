@@ -102,10 +102,23 @@ async fn test_end_to_end_readiness() {
         .await
         .expect("Failed to create backup");
 
+    let (stored_metadata, _) = backup_storage
+        .get_metadata_by_backup_id(TEST_BACKUP_ID)
+        .await
+        .expect("Failed to get backup metadata")
+        .expect("Backup metadata missing");
+    let mut account_lock = redis_cache_manager
+        .lock_backup(TEST_BACKUP_ID)
+        .await
+        .expect("Failed to lock backup");
     backup_storage
-        .get_by_backup_id(TEST_BACKUP_ID)
+        .get_backup_by_metadata(&stored_metadata, &account_lock)
         .await
         .expect("Failed to get backup");
+    account_lock
+        .release()
+        .await
+        .expect("Failed to release backup lock");
 
     backup_storage
         .delete_backup(TEST_BACKUP_ID)
