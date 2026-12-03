@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.2](https://github.com/worldcoin/backup-service/compare/0.11.1...0.11.2) - 2026-12-03
+
+### Fixed
+
+- address reported vuln with openidconnect and url ([#323](https://github.com/worldcoin/backup-service/pull/323))
+
+### Other
+
+- use OIDC for Docker hub pull ([#332](https://github.com/worldcoin/backup-service/pull/332))
+- run PR title validation on pull_request ([#331](https://github.com/worldcoin/backup-service/pull/331))
+- *(deps)* bump passkey from 0.5.0 to 0.6.0 ([#328](https://github.com/worldcoin/backup-service/pull/328))
+- update Backstage catalog ([#325](https://github.com/worldcoin/backup-service/pull/325))
+- *(deps)* bump axum from 0.8.8 to 0.8.9 ([#330](https://github.com/worldcoin/backup-service/pull/330))
+- *(deps)* bump metrics from 0.24.3 to 0.24.6 ([#329](https://github.com/worldcoin/backup-service/pull/329))
+- *(deps)* bump uuid from 1.29.0 to 1.29.3 ([#327](https://github.com/worldcoin/backup-service/pull/327))
+- *(deps)* bump futures from 0.3.31 to 0.3.34 ([#326](https://github.com/worldcoin/backup-service/pull/326))
+
 ## [0.11.1](https://github.com/worldcoin/backup-service/compare/0.11.0...0.11.1) - 2026-11-18
 
 ### Fixed
