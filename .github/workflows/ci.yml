@@ -12,6 +12,15 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Docker Hub OIDC is unavailable to fork and Dependabot pull requests.
+  IS_DOCKER_OIDC_AVAILABLE: >-
+    ${{
+      github.repository == 'worldcoin/backup-service' &&
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository) &&
+      'true' || 'false'
+    }}
 
 permissions:
   contents: read
@@ -34,7 +43,7 @@ jobs:
 
       - name: Get Rust version
         id: rust_version
-        run: echo "version=$(rustc --version | awk '{print $2}')" >> $GITHUB_OUTPUT
+        run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
 
       - name: Check code formatting
         run: cargo fmt -- --check
@@ -67,10 +76,9 @@ jobs:
     name: Tests
     runs-on:
       group: arc-public-4xlarge-amd64-runner
-
-    # Log in to Docker Hub if a token is provided to avoid public rate limiting
-    env:
-      IS_DOCKER_TOKEN_SET: ${{ (secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_TOKEN != '' && secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_USERNAME != '') && 'true' || 'false' }}
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - name: Checkout code
@@ -83,11 +91,12 @@ jobs:
           toolchain: stable
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0 https://github.com/docker/login-action/releases/tag/v4.4.0
-        if: ${{ env.IS_DOCKER_TOKEN_SET == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0 https://github.com/docker/login-action/releases/tag/v4.8.0
+        if: ${{ env.IS_DOCKER_OIDC_AVAILABLE == 'true' }}
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: d5b6a990-8684-4ea2-b33d-1e54f231557d
         with:
-          username: ${{ secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_TOKEN }}
+          username: toolsforhumanity
 
       - name: Start LocalStack
         env:
@@ -113,9 +122,7 @@ jobs:
       group: arc-public-4xlarge-amd64-runner
     permissions:
       contents: read
-
-    env:
-      IS_DOCKER_TOKEN_SET: ${{ (secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_TOKEN != '' && secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_USERNAME != '') && 'true' || 'false' }}
+      id-token: write
 
     steps:
       - name: Checkout code
@@ -124,11 +131,12 @@ jobs:
           persist-credentials: false
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0 https://github.com/docker/login-action/releases/tag/v4.4.0
-        if: ${{ env.IS_DOCKER_TOKEN_SET == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0 https://github.com/docker/login-action/releases/tag/v4.8.0
+        if: ${{ env.IS_DOCKER_OIDC_AVAILABLE == 'true' }}
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: d5b6a990-8684-4ea2-b33d-1e54f231557d
         with:
-          username: ${{ secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_TOKEN }}
+          username: toolsforhumanity
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0 https://github.com/docker/setup-buildx-action/releases/tag/v4.2.0
@@ -173,9 +181,9 @@ jobs:
     name: Cargo deny
     runs-on:
       group: arc-public-large-amd64-runner
-
-    env:
-      IS_DOCKER_TOKEN_SET: ${{ (secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_TOKEN != '' && secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_USERNAME != '') && 'true' || 'false' }}
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - name: Checkout code
@@ -184,11 +192,12 @@ jobs:
           persist-credentials: false
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0 https://github.com/docker/login-action/releases/tag/v4.4.0
-        if: ${{ env.IS_DOCKER_TOKEN_SET == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0 https://github.com/docker/login-action/releases/tag/v4.8.0
+        if: ${{ env.IS_DOCKER_OIDC_AVAILABLE == 'true' }}
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: d5b6a990-8684-4ea2-b33d-1e54f231557d
         with:
-          username: ${{ secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_PULL_PUBLIC_IMAGES_TOKEN }}
+          username: toolsforhumanity
 
       - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # 2026-06-30
         with:
