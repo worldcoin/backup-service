@@ -270,6 +270,7 @@ impl From<ChallengeManagerError> for ErrorResponse {
                 ErrorResponse::internal_server_error()
             }
             ChallengeManagerError::FailedToDecryptToken(_)
+            | ChallengeManagerError::MalformedToken
             | ChallengeManagerError::NoValidPayloadClaim
             | ChallengeManagerError::NoValidChallengeTypeClaim
             | ChallengeManagerError::NoValidChallengeContextClaim

@@ -1,5 +1,5 @@
 use crate::kms_jwe::{Aes256GcmKwJweEncrypter, KmsJwe};
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use josekit::jwe::JweHeader;
 use josekit::jwt::{decode_with_decrypter, encode_with_encrypter, JwtPayload};
@@ -9,6 +9,13 @@ use std::ops::Add;
 use std::time::{Duration, SystemTime};
 use strum_macros::{Display, EnumString};
 use types::Authorization;
+
+/// Number of dot-separated segments in a compact JWE (RFC 7516, section 3.1).
+const COMPACT_JWE_SEGMENTS: usize = 5;
+/// Length in bytes of the AES-GCM authentication tag of a challenge token (RFC 7518, section 5.3).
+const AES_GCM_TAG_LEN: usize = 16;
+/// Counts challenge tokens rejected before decryption, labelled by `reason`.
+const MALFORMED_CHALLENGE_TOKEN_METRIC: &str = "challenge_token_malformed_total";
 
 /// Checks authenticity of each challenge for keypair and passkeys during the verification
 /// using tokens signed with AWS KMS. Note that it does not generate challenges or verify
@@ -104,6 +111,8 @@ impl ChallengeManager {
         expected_challenge_type: ChallengeType,
         challenge_token: ChallengeToken,
     ) -> Result<(TokenPayload, ChallengeContext), ChallengeManagerError> {
+        ensure_full_length_tag(&challenge_token)?;
+
         let decrypter = self.kms_jwe.decrypter.clone();
         let (jwt_payload, _header) = tokio::task::spawn_blocking(move || {
             decode_with_decrypter(challenge_token, &*decrypter)
@@ -155,6 +164,35 @@ impl ChallengeManager {
     }
 }
 
+/// Rejects any token that is not a compact JWE with a full-length AES-GCM authentication tag.
+///
+/// `josekit` hands the tag to OpenSSL as is, and OpenSSL only compares as many tag bytes as it
+/// is given. Without this check a token with a shortened tag decrypts to the same challenge under
+/// a different token text (bypassing replay tracking, which is keyed on the token text), and the
+/// integrity of the claims is only as strong as the shortest tag accepted.
+fn ensure_full_length_tag(challenge_token: &str) -> Result<(), ChallengeManagerError> {
+    let reject = |reason: &'static str| {
+        metrics::counter!(MALFORMED_CHALLENGE_TOKEN_METRIC, "reason" => reason).increment(1);
+        ChallengeManagerError::MalformedToken
+    };
+
+    let segments: Vec<&str> = challenge_token.split('.').collect();
+    if segments.len() != COMPACT_JWE_SEGMENTS {
+        return Err(reject("segment_count"));
+    }
+
+    // Same engine `josekit` decodes with: no padding and no non-canonical trailing bits, so a
+    // given tag has exactly one accepted encoding.
+    let tag = URL_SAFE_NO_PAD
+        .decode(segments[COMPACT_JWE_SEGMENTS - 1])
+        .map_err(|_| reject("tag_encoding"))?;
+    if tag.len() != AES_GCM_TAG_LEN {
+        return Err(reject("tag_length"));
+    }
+
+    Ok(())
+}
+
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum ChallengeManagerError {
@@ -168,6 +206,9 @@ pub enum ChallengeManagerError {
     FailedToDecryptToken(josekit::JoseError),
     #[error("Tokio error: {0}")]
     TokioError(#[from] tokio::task::JoinError),
+    /// The token is not a compact JWE with a full-length authentication tag.
+    #[error("Malformed challenge token")]
+    MalformedToken,
     #[error("No valid payload claim in token")]
     NoValidPayloadClaim,
     #[error("No valid challenge type claim in token")]
@@ -369,10 +410,114 @@ mod tests {
         let result = challenge_manager
             .extract_token_payload(ChallengeType::Passkey, challenge_token)
             .await;
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Failed to decrypt token: Invalid JWE format: Invalid last symbol 105, offset 22."
+        assert_eq!(result.unwrap_err().to_string(), "Malformed challenge token");
+    }
+
+    #[tokio::test]
+    async fn test_extract_challenge_token_with_tampered_authentication_tag() {
+        let kms_jwe = get_kms_jwe().await;
+        let challenge_manager = ChallengeManager::new(Duration::from_mins(1), kms_jwe);
+
+        let challenge_token = challenge_manager
+            .create_challenge_token(
+                ChallengeType::Passkey,
+                &[1, 2, 3],
+                ChallengeContext::Create {},
+            )
+            .await
+            .unwrap();
+
+        // same length, different content: passes the structural check and fails authentication
+        let (rest, tag_b64) = challenge_token.rsplit_once('.').unwrap();
+        let mut tag = URL_SAFE_NO_PAD.decode(tag_b64).unwrap();
+        tag[0] ^= 1;
+        let tampered_token = format!("{rest}.{}", URL_SAFE_NO_PAD.encode(&tag));
+
+        let result = challenge_manager
+            .extract_token_payload(ChallengeType::Passkey, tampered_token)
+            .await;
+        assert!(
+            matches!(result, Err(ChallengeManagerError::FailedToDecryptToken(_))),
+            "tampered tag was not rejected by decryption: {result:?}"
         );
+    }
+
+    /// A token whose AES-GCM tag was shortened must be rejected. OpenSSL only compares as many
+    /// tag bytes as it is given, so a shortened tag would otherwise decrypt to the same challenge
+    /// under a different token text, which defeats replay tracking.
+    #[tokio::test]
+    async fn test_extract_challenge_token_rejects_truncated_authentication_tag() {
+        let kms_jwe = get_kms_jwe().await;
+        let challenge_manager = ChallengeManager::new(Duration::from_mins(1), kms_jwe);
+
+        let challenge_token = challenge_manager
+            .create_challenge_token(
+                ChallengeType::Keypair,
+                &[1, 2, 3],
+                ChallengeContext::RetrieveMetadata {},
+            )
+            .await
+            .unwrap();
+
+        let (rest, tag_b64) = challenge_token.rsplit_once('.').unwrap();
+        let tag = URL_SAFE_NO_PAD.decode(tag_b64).unwrap();
+        assert_eq!(tag.len(), AES_GCM_TAG_LEN);
+
+        for tag_len in 1..AES_GCM_TAG_LEN {
+            let altered_token = format!("{rest}.{}", URL_SAFE_NO_PAD.encode(&tag[..tag_len]));
+            let result = challenge_manager
+                .extract_token_payload(ChallengeType::Keypair, altered_token)
+                .await;
+            assert!(
+                matches!(result, Err(ChallengeManagerError::MalformedToken)),
+                "tag of {tag_len} bytes was not rejected: {result:?}"
+            );
+        }
+
+        // the untouched token is still accepted
+        challenge_manager
+            .extract_token_payload(ChallengeType::Keypair, challenge_token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_extract_challenge_token_rejects_malformed_structure() {
+        let kms_jwe = get_kms_jwe().await;
+        let challenge_manager = ChallengeManager::new(Duration::from_mins(1), kms_jwe);
+
+        let challenge_token = challenge_manager
+            .create_challenge_token(
+                ChallengeType::Keypair,
+                &[1, 2, 3],
+                ChallengeContext::RetrieveMetadata {},
+            )
+            .await
+            .unwrap();
+        let (rest, tag_b64) = challenge_token.rsplit_once('.').unwrap();
+
+        let malformed_tokens = [
+            String::new(),
+            "a.b.c.d".to_string(),
+            // no tag
+            format!("{rest}."),
+            // extra segment
+            format!("{challenge_token}.{tag_b64}"),
+            // tag is not valid base64url
+            format!("{rest}.{}", "!".repeat(22)),
+            // tag is longer than 16 bytes
+            format!("{rest}.{}", URL_SAFE_NO_PAD.encode([0u8; 17])),
+        ];
+
+        for token in malformed_tokens {
+            let result = challenge_manager
+                .extract_token_payload(ChallengeType::Keypair, token.clone())
+                .await;
+            assert!(
+                matches!(result, Err(ChallengeManagerError::MalformedToken)),
+                "token {token:?} was not rejected as malformed: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
