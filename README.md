@@ -60,3 +60,7 @@ python3 tests/e2e/create-and-retrieve-backup.py \
   --url "https://tfh-backup-api.dev-nethermind.xyz" \
   --attestation-token "$ATTESTATION_TOKEN"
 ```
+
+## Release signatures
+
+See [release verification and signing](.github/release-signing.md).
