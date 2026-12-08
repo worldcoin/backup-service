@@ -378,9 +378,10 @@ async fn retrieve_metadata_error_code(authorization: &serde_json::Value, token: 
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    body["error"]["code"].as_str().unwrap().to_string()
+    common::parse_response_body(response).await["error"]["code"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 // A used token must not be replayable, either as-is or with a shortened AES-GCM tag that would
@@ -391,13 +392,7 @@ async fn test_retrieve_metadata_rejects_replay_with_truncated_tag() {
 
     let challenge_response =
         common::send_post_request("/v1/retrieve-metadata/challenge/keypair", json!({})).await;
-    let body = challenge_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    let challenge_response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let challenge_response = common::parse_response_body(challenge_response).await;
     let token = challenge_response["token"].as_str().unwrap();
 
     let authorization = json!({
