@@ -18,42 +18,20 @@ CHECKSUMS = "release-checksums.sha512"
 SIGNATURE = CHECKSUMS + ".mldsa65.sig"
 
 
-def command(*args, timeout=60):
-    return subprocess.check_output(args, timeout=timeout)
-
-
-def release_record(tag):
-    release = json.loads(command("gh", "api", f"repos/{REPOSITORY}/releases/tags/{tag}"))
-    if release["tag_name"] != tag or release["draft"]:
-        raise ValueError(f"{tag} is not a published GitHub release")
-    return release
-
-
-def image_subject(image, version, commit, workflow):
-    digest = command("oras", "resolve", f"{image}:{version}").decode().strip()
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-        raise ValueError("OCI registry returned an invalid image digest")
-    reference = f"{image}@{digest}"
-    command(
-        "gh", "attestation", "verify", f"oci://{reference}",
-        "--repo", REPOSITORY, "--signer-workflow", f"{REPOSITORY}/.github/workflows/{workflow}",
-        "--source-digest", commit, "--format", "json",
-        timeout=120,
-    )
-    return {"type": "oci-image", "reference": reference}
-
-
-def valid_tag(tag):
-    return re.fullmatch(VERSION, tag) is not None
-
-
-def release_subjects(tag, commit):
-    release = release_record(tag)
-    if release["prerelease"]:
-        # The existing publication workflow intentionally skips images for prereleases.
-        source = command("git", "archive", "--format=tar", "--prefix=backup-service/", commit)
-        return [{"type": "git-archive", "sha256": hashlib.sha256(source).hexdigest()}]
-    return [image_subject(f"ghcr.io/{REPOSITORY}", tag, commit, "release-docker.yml")]
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("prepare", "sign"))
+    parser.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    if args.operation == "prepare":
+        prepare(os.environ["RELEASE_TAG"], os.environ["GITHUB_SHA"], args.directory)
+    else:
+        sign(
+            args.directory,
+            os.environ["RELEASE_MANIFEST_SHA256"],
+            os.environ["RELEASE_PQC_KEY_ARN"],
+            os.environ["RELEASE_PQC_PUBLIC_KEY_SHA256"],
+        )
 
 
 def prepare(tag, approved_commit, output):
@@ -120,20 +98,42 @@ def sign(output, expected_manifest_sha256, key_arn, expected_fingerprint):
     (output / "release-mldsa65.der").write_bytes(spki)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "sign"))
-    parser.add_argument("directory", type=Path)
-    args = parser.parse_args()
-    if args.operation == "prepare":
-        prepare(os.environ["RELEASE_TAG"], os.environ["GITHUB_SHA"], args.directory)
-    else:
-        sign(
-            args.directory,
-            os.environ["RELEASE_MANIFEST_SHA256"],
-            os.environ["RELEASE_PQC_KEY_ARN"],
-            os.environ["RELEASE_PQC_PUBLIC_KEY_SHA256"],
-        )
+def valid_tag(tag):
+    return re.fullmatch(VERSION, tag) is not None
+
+
+def release_subjects(tag, commit):
+    release = release_record(tag)
+    if release["prerelease"]:
+        # The existing publication workflow intentionally skips images for prereleases.
+        source = command("git", "archive", "--format=tar", "--prefix=backup-service/", commit)
+        return [{"type": "git-archive", "sha256": hashlib.sha256(source).hexdigest()}]
+    return [image_subject(f"ghcr.io/{REPOSITORY}", tag, commit, "release-docker.yml")]
+
+
+def image_subject(image, version, commit, workflow):
+    digest = command("oras", "resolve", f"{image}:{version}").decode().strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("OCI registry returned an invalid image digest")
+    reference = f"{image}@{digest}"
+    command(
+        "gh", "attestation", "verify", f"oci://{reference}",
+        "--repo", REPOSITORY, "--signer-workflow", f"{REPOSITORY}/.github/workflows/{workflow}",
+        "--source-digest", commit, "--format", "json",
+        timeout=120,
+    )
+    return {"type": "oci-image", "reference": reference}
+
+
+def release_record(tag):
+    release = json.loads(command("gh", "api", f"repos/{REPOSITORY}/releases/tags/{tag}"))
+    if release["tag_name"] != tag or release["draft"]:
+        raise ValueError(f"{tag} is not a published GitHub release")
+    return release
+
+
+def command(*args, timeout=60):
+    return subprocess.check_output(args, timeout=timeout)
 
 
 if __name__ == "__main__":
