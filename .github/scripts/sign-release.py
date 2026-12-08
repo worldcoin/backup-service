@@ -79,7 +79,15 @@ def prepare(tag, approved_commit, output):
     (output / CHECKSUMS).write_text(f"{hashlib.sha512(contents).hexdigest()}  {MANIFEST}\n")
 
 
-def sign(output, key_arn, expected_fingerprint):
+def sign(output, expected_manifest_sha256, key_arn, expected_fingerprint):
+    manifest = (output / MANIFEST).read_bytes()
+    if hashlib.sha256(manifest).hexdigest() != expected_manifest_sha256:
+        raise ValueError("Release manifest does not match the digest shown for approval")
+    checksums = output / CHECKSUMS
+    digest = hashlib.sha512(manifest).hexdigest()
+    if checksums.read_bytes() != f"{digest}  {MANIFEST}\n".encode("ascii"):
+        raise ValueError("Release manifest checksums do not match")
+
     key = re.fullmatch(r"arn:aws:kms:([a-z0-9-]+):[0-9]{12}:key/[0-9a-f-]{36}", key_arn)
     if not key or not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint):
         raise ValueError("An immutable AWS KMS key ARN and SHA-256 public-key fingerprint are required")
@@ -96,10 +104,6 @@ def sign(output, key_arn, expected_fingerprint):
     ):
         raise ValueError("KMS returned an unexpected key, usage, algorithm or public-key fingerprint")
 
-    checksums = output / CHECKSUMS
-    digest = hashlib.sha512((output / MANIFEST).read_bytes()).hexdigest()
-    if checksums.read_bytes() != f"{digest}  {MANIFEST}\n".encode("ascii"):
-        raise ValueError("Release manifest checksums do not match")
     args = (
         "--key-id", key_arn, "--signing-algorithm", ALGORITHM, "--message-type", "RAW",
         "--message", f"fileb://{checksums}",
@@ -124,7 +128,12 @@ def main():
     if args.operation == "prepare":
         prepare(os.environ["RELEASE_TAG"], os.environ["GITHUB_SHA"], args.directory)
     else:
-        sign(args.directory, os.environ["RELEASE_PQC_KEY_ARN"], os.environ["RELEASE_PQC_PUBLIC_KEY_SHA256"])
+        sign(
+            args.directory,
+            os.environ["RELEASE_MANIFEST_SHA256"],
+            os.environ["RELEASE_PQC_KEY_ARN"],
+            os.environ["RELEASE_PQC_PUBLIC_KEY_SHA256"],
+        )
 
 
 if __name__ == "__main__":
