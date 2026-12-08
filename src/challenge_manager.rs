@@ -481,8 +481,8 @@ mod tests {
             .unwrap();
     }
 
-    /// A full-length tag has other spellings that lenient base64 decoders map to the same bytes.
-    /// Each would be a distinct token text for the same challenge, so all must be rejected.
+    /// Lenient base64 decoders map these spellings to the same tag bytes. Rejecting them here keeps
+    /// one token text per challenge without relying on josekit's decoder staying strict.
     #[tokio::test]
     async fn test_extract_challenge_token_rejects_alternate_tag_encodings() {
         use base64::alphabet::URL_SAFE as URL_SAFE_ALPHABET;
@@ -504,7 +504,7 @@ mod tests {
         let tag = URL_SAFE_NO_PAD.decode(tag_b64).unwrap();
 
         // 16 bytes leave 4 unused bits in the last character; setting one keeps the same bytes.
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let alphabet = URL_SAFE_ALPHABET.as_str().as_bytes();
         let last = tag_b64.as_bytes()[tag_b64.len() - 1];
         let index = alphabet.iter().position(|&c| c == last).unwrap();
         let trailing_bits = format!(
@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(lenient.decode(&trailing_bits).unwrap(), tag);
 
         let padded = URL_SAFE.encode(&tag);
-        assert_eq!(URL_SAFE.decode(&padded).unwrap(), tag);
+        assert_eq!(lenient.decode(&padded).unwrap(), tag);
 
         for alternate_tag in [padded, trailing_bits] {
             let result = challenge_manager
