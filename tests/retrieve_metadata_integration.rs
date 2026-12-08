@@ -2,7 +2,7 @@ mod common;
 
 use crate::common::{create_test_backup_with_sync_keypair, sign_keypair_challenge};
 use axum::http::StatusCode;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use http_body_util::BodyExt;
 use serde_json::json;
@@ -369,4 +369,66 @@ async fn test_retrieve_metadata_when_backup_no_longer_exists() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let error_response: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(error_response["error"]["code"], "backup_does_not_exist");
+}
+
+async fn retrieve_metadata_error_code(authorization: &serde_json::Value, token: &str) -> String {
+    let response = common::send_post_request(
+        "/v1/retrieve-metadata",
+        json!({ "authorization": authorization, "challengeToken": token }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    body["error"]["code"].as_str().unwrap().to_string()
+}
+
+// A used token must not be replayable, either as-is or with a shortened AES-GCM tag that would
+// decrypt to the same challenge under a new token text.
+#[tokio::test]
+async fn test_retrieve_metadata_rejects_replay_with_truncated_tag() {
+    let ((_, _), _, sync_secret_key) = create_test_backup_with_sync_keypair(b"TEST BACKUP").await;
+
+    let challenge_response =
+        common::send_post_request("/v1/retrieve-metadata/challenge/keypair", json!({})).await;
+    let body = challenge_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let challenge_response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let token = challenge_response["token"].as_str().unwrap();
+
+    let authorization = json!({
+        "kind": "EC_KEYPAIR",
+        "publicKey": STANDARD.encode(sync_secret_key.public_key().to_sec1_bytes()),
+        "signature": sign_keypair_challenge(
+            &sync_secret_key,
+            challenge_response["challenge"].as_str().unwrap(),
+        ),
+    });
+
+    let response = common::send_post_request(
+        "/v1/retrieve-metadata",
+        json!({ "authorization": authorization, "challengeToken": token }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert_eq!(
+        retrieve_metadata_error_code(&authorization, token).await,
+        "already_used"
+    );
+
+    let (rest, tag) = token.rsplit_once('.').unwrap();
+    let tag = URL_SAFE_NO_PAD.decode(tag).unwrap();
+    for tag_len in [15, 1] {
+        let truncated_token = format!("{rest}.{}", URL_SAFE_NO_PAD.encode(&tag[..tag_len]));
+        assert_eq!(
+            retrieve_metadata_error_code(&authorization, &truncated_token).await,
+            "jwt_error",
+            "{tag_len}-byte tag"
+        );
+    }
 }
