@@ -481,6 +481,59 @@ mod tests {
             .unwrap();
     }
 
+    /// Lenient base64 decoders map these spellings to the same tag bytes. Rejecting them here keeps
+    /// one token text per challenge without relying on josekit's decoder staying strict.
+    #[tokio::test]
+    async fn test_extract_challenge_token_rejects_alternate_tag_encodings() {
+        use base64::alphabet::URL_SAFE as URL_SAFE_ALPHABET;
+        use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE};
+        use base64::engine::DecodePaddingMode;
+
+        let kms_jwe = get_kms_jwe().await;
+        let challenge_manager = ChallengeManager::new(Duration::from_mins(1), kms_jwe);
+
+        let challenge_token = challenge_manager
+            .create_challenge_token(
+                ChallengeType::Keypair,
+                &[1, 2, 3],
+                ChallengeContext::RetrieveMetadata {},
+            )
+            .await
+            .unwrap();
+        let (rest, tag_b64) = challenge_token.rsplit_once('.').unwrap();
+        let tag = URL_SAFE_NO_PAD.decode(tag_b64).unwrap();
+
+        // 16 bytes leave 4 unused bits in the last character; setting one keeps the same bytes.
+        let alphabet = URL_SAFE_ALPHABET.as_str().as_bytes();
+        let last = tag_b64.as_bytes()[tag_b64.len() - 1];
+        let index = alphabet.iter().position(|&c| c == last).unwrap();
+        let trailing_bits = format!(
+            "{}{}",
+            &tag_b64[..tag_b64.len() - 1],
+            alphabet[index ^ 1] as char
+        );
+        let lenient = GeneralPurpose::new(
+            &URL_SAFE_ALPHABET,
+            GeneralPurposeConfig::new()
+                .with_decode_allow_trailing_bits(true)
+                .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+        );
+        assert_eq!(lenient.decode(&trailing_bits).unwrap(), tag);
+
+        let padded = URL_SAFE.encode(&tag);
+        assert_eq!(lenient.decode(&padded).unwrap(), tag);
+
+        for alternate_tag in [padded, trailing_bits] {
+            let result = challenge_manager
+                .extract_token_payload(ChallengeType::Keypair, format!("{rest}.{alternate_tag}"))
+                .await;
+            assert!(
+                matches!(result, Err(ChallengeManagerError::MalformedToken)),
+                "tag {alternate_tag:?} was not rejected as malformed: {result:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_extract_challenge_token_rejects_malformed_structure() {
         let kms_jwe = get_kms_jwe().await;
