@@ -191,7 +191,6 @@ impl RedisCacheManager {
             hash_token(USED_CHALLENGE_PAYLOAD_PREFIX, challenge),
             hash_token(USED_CHALLENGE_PREFIX, challenge_token.as_bytes()),
         ];
-        // Separate commands, not MULTI: the keys can hash to different cluster slots.
         let mut redis = self.redis.clone();
         for key in keys {
             let result = redis.set_options(&key, true, set_once.clone()).await?;
