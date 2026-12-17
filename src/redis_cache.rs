@@ -11,7 +11,7 @@ use types::OidcProvider;
 ///
 /// # Use Cases
 /// - It is used to store tokens that are used to add a sync factor to a backup.
-/// - It is also used to prevent replay attacks by storing used challenge tokens.
+/// - It is also used to prevent replay attacks by storing used challenges.
 #[derive(Clone)]
 pub struct RedisCacheManager {
     default_ttl: Duration,
@@ -187,23 +187,17 @@ impl RedisCacheManager {
             .conditional_set(ExistenceCheck::NX);
         // TODO: drop the token-text key once no release that may be rolled back to checks it. Until
         // then, tokens burned by older pods stay burned here, and vice versa on rollback.
-        let (challenge_set, token_set): (Option<String>, Option<String>) = redis::pipe()
-            .atomic()
-            .set_options(
-                hash_token(USED_CHALLENGE_PAYLOAD_PREFIX, challenge),
-                true,
-                set_once.clone(),
-            )
-            .set_options(
-                hash_token(USED_CHALLENGE_PREFIX, challenge_token.as_bytes()),
-                true,
-                set_once,
-            )
-            .query_async(&mut self.redis.clone())
-            .await?;
-
-        if challenge_set.is_none() || token_set.is_none() {
-            return Err(RedisCacheError::AlreadyUsed);
+        let keys = [
+            hash_token(USED_CHALLENGE_PAYLOAD_PREFIX, challenge),
+            hash_token(USED_CHALLENGE_PREFIX, challenge_token.as_bytes()),
+        ];
+        // Separate commands, not MULTI: the keys can hash to different cluster slots.
+        let mut redis = self.redis.clone();
+        for key in keys {
+            let result = redis.set_options(&key, true, set_once.clone()).await?;
+            if result.is_none() {
+                return Err(RedisCacheError::AlreadyUsed);
+            }
         }
 
         Ok(())
