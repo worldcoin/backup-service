@@ -167,9 +167,9 @@ impl ChallengeManager {
 /// Rejects any token that is not a compact JWE with a full-length AES-GCM authentication tag.
 ///
 /// `josekit` hands the tag to OpenSSL as is, and OpenSSL only compares as many tag bytes as it
-/// is given. Without this check a token with a shortened tag decrypts to the same challenge under
-/// a different token text (bypassing replay tracking, which is keyed on the token text), and the
-/// integrity of the claims is only as strong as the shortest tag accepted.
+/// is given. Without this check the integrity of the claims is only as strong as the shortest tag
+/// accepted, and one challenge gets many token texts (see `RedisCacheManager::use_challenge_token`
+/// for why replay tracking no longer depends on the token text).
 fn ensure_full_length_tag(challenge_token: &str) -> Result<(), ChallengeManagerError> {
     let reject = |reason: &'static str| {
         metrics::counter!(MALFORMED_CHALLENGE_TOKEN_METRIC, "reason" => reason).increment(1);
@@ -443,8 +443,7 @@ mod tests {
     }
 
     /// A token whose AES-GCM tag was shortened must be rejected. OpenSSL only compares as many
-    /// tag bytes as it is given, so a shortened tag would otherwise decrypt to the same challenge
-    /// under a different token text, which defeats replay tracking.
+    /// tag bytes as it is given, so a shortened tag would otherwise weaken claim integrity.
     #[tokio::test]
     async fn test_extract_challenge_token_rejects_truncated_authentication_tag() {
         let kms_jwe = get_kms_jwe().await;

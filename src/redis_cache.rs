@@ -182,31 +182,27 @@ impl RedisCacheManager {
         challenge_token: &str,
         challenge: &[u8],
     ) -> Result<(), RedisCacheError> {
-        self.set_once(&hash_token(USED_CHALLENGE_PAYLOAD_PREFIX, challenge))
-            .await?;
-        // TODO: remove once no pod in any environment keys used challenges on the token text.
-        // Until then, tokens burned by older pods stay burned here, and vice versa on rollback.
-        self.set_once(&hash_token(
-            USED_CHALLENGE_PREFIX,
-            challenge_token.as_bytes(),
-        ))
-        .await
-    }
-
-    /// Atomically creates `key` with the used-challenge TTL, failing if it already exists.
-    async fn set_once(&self, key: &str) -> Result<(), RedisCacheError> {
-        let mut redis = self.redis.clone();
-        let result = redis
+        let set_once = SetOptions::default()
+            .with_expiration(SetExpiry::EX(self.used_challenge_ttl.as_secs()))
+            .conditional_set(ExistenceCheck::NX);
+        // TODO: drop the token-text key once no release that may be rolled back to checks it. Until
+        // then, tokens burned by older pods stay burned here, and vice versa on rollback.
+        let (challenge_set, token_set): (Option<String>, Option<String>) = redis::pipe()
+            .atomic()
             .set_options(
-                key,
+                hash_token(USED_CHALLENGE_PAYLOAD_PREFIX, challenge),
                 true,
-                SetOptions::default()
-                    .with_expiration(SetExpiry::EX(self.used_challenge_ttl.as_secs()))
-                    .conditional_set(ExistenceCheck::NX),
+                set_once.clone(),
             )
+            .set_options(
+                hash_token(USED_CHALLENGE_PREFIX, challenge_token.as_bytes()),
+                true,
+                set_once,
+            )
+            .query_async(&mut self.redis.clone())
             .await?;
 
-        if result.is_none() || result.unwrap_or_default() != "OK" {
+        if challenge_set.is_none() || token_set.is_none() {
             return Err(RedisCacheError::AlreadyUsed);
         }
 
@@ -592,8 +588,12 @@ mod tests {
 
         // A pod that only keys on the token text burned this token before the deploy.
         let burned_token = format!("burned_token_{}", uuid::Uuid::new_v4());
-        token_manager
-            .set_once(&hash_token(USED_CHALLENGE_PREFIX, burned_token.as_bytes()))
+        let _: Option<String> = redis
+            .set_options(
+                hash_token(USED_CHALLENGE_PREFIX, burned_token.as_bytes()),
+                true,
+                SetOptions::default().with_expiration(SetExpiry::EX(60)),
+            )
             .await
             .unwrap();
         let result = token_manager

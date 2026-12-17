@@ -2,6 +2,8 @@ mod common;
 
 use crate::common::{create_test_backup_with_sync_keypair, sign_keypair_challenge};
 use axum::http::StatusCode;
+use backup_service::environment::Environment;
+use backup_service::redis_cache::{RedisCacheError, RedisCacheManager};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use http_body_util::BodyExt;
@@ -426,4 +428,44 @@ async fn test_retrieve_metadata_rejects_replay_with_truncated_tag() {
             "{tag_len}-byte tag"
         );
     }
+}
+
+// Replay protection must key on the challenge the route verified, not on the token text.
+#[tokio::test]
+async fn test_retrieve_metadata_burns_the_issued_challenge() {
+    let ((_, _), _, sync_secret_key) = create_test_backup_with_sync_keypair(b"TEST BACKUP").await;
+
+    let challenge_response =
+        common::send_post_request("/v1/retrieve-metadata/challenge/keypair", json!({})).await;
+    let challenge_response = common::parse_response_body(challenge_response).await;
+    let challenge = challenge_response["challenge"].as_str().unwrap();
+
+    let response = common::send_post_request(
+        "/v1/retrieve-metadata",
+        json!({
+            "authorization": {
+                "kind": "EC_KEYPAIR",
+                "publicKey": STANDARD.encode(sync_secret_key.public_key().to_sec1_bytes()),
+                "signature": sign_keypair_challenge(&sync_secret_key, challenge),
+            },
+            "challengeToken": challenge_response["token"],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let environment = Environment::development(None);
+    let cache = RedisCacheManager::new(environment, environment.cache_default_ttl())
+        .await
+        .unwrap();
+    let result = cache
+        .use_challenge_token(
+            &format!("unrelated_token_text_{}", uuid::Uuid::new_v4()),
+            &STANDARD.decode(challenge).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(RedisCacheError::AlreadyUsed)),
+        "{result:?}"
+    );
 }

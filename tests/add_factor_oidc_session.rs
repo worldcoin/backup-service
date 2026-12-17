@@ -62,9 +62,9 @@ async fn same_session_request_with_challenges(
     (request, challenges)
 }
 
+/// Uses fresh token text, so only the challenge key can make this conflict with the request.
 async fn use_challenge(
     cache: &RedisCacheManager,
-    request: &Value,
     challenges: &Value,
     field: &str,
 ) -> Result<(), RedisCacheError> {
@@ -72,7 +72,7 @@ async fn use_challenge(
         .decode(challenges[field].as_str().unwrap())
         .unwrap();
     cache
-        .use_challenge_token(request[field].as_str().unwrap(), &challenge)
+        .use_challenge_token(&format!("probe_{}", Uuid::new_v4()), &challenge)
         .await
 }
 
@@ -105,7 +105,7 @@ async fn same_session_consumes_both_challenges_and_rejects_fresh_challenge_repla
         .await
         .unwrap();
     for field in ["existingFactorChallengeToken", "newFactorChallengeToken"] {
-        let result = use_challenge(&cache, &request, &challenges, field).await;
+        let result = use_challenge(&cache, &challenges, field).await;
         let Err(RedisCacheError::AlreadyUsed) = result else {
             panic!("Challenge was not consumed: {field}: {result:?}");
         };
@@ -201,9 +201,7 @@ async fn same_session_rejects_either_spent_challenge_with_a_fresh_nonce() {
         let cache = RedisCacheManager::new(test.environment, test.environment.cache_default_ttl())
             .await
             .unwrap();
-        use_challenge(&cache, &request, &challenges, field)
-            .await
-            .unwrap();
+        use_challenge(&cache, &challenges, field).await.unwrap();
         let response =
             send_post_request_with_environment("/v1/add-factor", request, Some(test.environment))
                 .await;
