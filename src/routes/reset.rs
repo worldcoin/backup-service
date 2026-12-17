@@ -67,7 +67,7 @@ pub async fn handler(
     async move {
         // Step 5: Mark the challenge token as used (replay protection)
         redis_cache_manager
-            .use_challenge_token(request.challenge_token.clone())
+            .use_challenge_token(&request.challenge_token, &challenge_token_payload)
             .await
             .map_err(ErrorResponse::from)?;
 

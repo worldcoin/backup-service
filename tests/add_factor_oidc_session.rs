@@ -8,6 +8,8 @@ use crate::common::{
 use axum::http::StatusCode;
 use backup_service::redis_cache::{RedisCacheError, RedisCacheManager};
 use backup_service_test_utils::MockOidcProvider;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use openidconnect::SubjectIdentifier;
 use p256::SecretKey;
 use serde_json::{json, Value};
@@ -15,6 +17,17 @@ use serial_test::serial;
 use uuid::Uuid;
 
 async fn same_session_request(token: &str, public_key: &str, secret_key: &SecretKey) -> Value {
+    same_session_request_with_challenges(token, public_key, secret_key)
+        .await
+        .0
+}
+
+/// Also returns the issued challenges, keyed by the request's token field.
+async fn same_session_request_with_challenges(
+    token: &str,
+    public_key: &str,
+    secret_key: &SecretKey,
+) -> (Value, Value) {
     let challenges = get_add_factor_challenges_generic(
         json!({ "kind": "OIDC_ACCOUNT", "oidcToken": token }),
         Some("OIDC_ACCOUNT"),
@@ -28,7 +41,7 @@ async fn same_session_request(token: &str, public_key: &str, secret_key: &Secret
             "signature": sign_keypair_challenge(secret_key, challenges[challenge].as_str().unwrap()),
         })
     };
-    json!({
+    let request = json!({
         "existingFactorAuthorization": authorization("existingFactorChallenge"),
         "existingFactorChallengeToken": challenges["existingFactorToken"],
         "newFactorAuthorization": authorization("newFactorChallenge"),
@@ -41,7 +54,26 @@ async fn same_session_request(token: &str, public_key: &str, secret_key: &Secret
             "turnkeyUserId": "TURNKEY_USER_ID",
             "turnkeyPrivateKeyId": "TURNKEY_PRIVATE_KEY_ID"
         }
-    })
+    });
+    let challenges = json!({
+        "existingFactorChallengeToken": challenges["existingFactorChallenge"],
+        "newFactorChallengeToken": challenges["newFactorChallenge"],
+    });
+    (request, challenges)
+}
+
+async fn use_challenge(
+    cache: &RedisCacheManager,
+    request: &Value,
+    challenges: &Value,
+    field: &str,
+) -> Result<(), RedisCacheError> {
+    let challenge = STANDARD
+        .decode(challenges[field].as_str().unwrap())
+        .unwrap();
+    cache
+        .use_challenge_token(request[field].as_str().unwrap(), &challenge)
+        .await
 }
 
 #[tokio::test]
@@ -59,7 +91,8 @@ async fn same_session_consumes_both_challenges_and_rejects_fresh_challenge_repla
         Some(SubjectIdentifier::new(subject)),
         &public_key,
     );
-    let request = same_session_request(&token, &public_key, &secret_key).await;
+    let (request, challenges) =
+        same_session_request_with_challenges(&token, &public_key, &secret_key).await;
     let response = send_post_request_with_environment(
         "/v1/add-factor",
         request.clone(),
@@ -72,9 +105,7 @@ async fn same_session_consumes_both_challenges_and_rejects_fresh_challenge_repla
         .await
         .unwrap();
     for field in ["existingFactorChallengeToken", "newFactorChallengeToken"] {
-        let result = cache
-            .use_challenge_token(request[field].as_str().unwrap().to_string())
-            .await;
+        let result = use_challenge(&cache, &request, &challenges, field).await;
         let Err(RedisCacheError::AlreadyUsed) = result else {
             panic!("Challenge was not consumed: {field}: {result:?}");
         };
@@ -165,12 +196,12 @@ async fn same_session_rejects_either_spent_challenge_with_a_fresh_nonce() {
             Some(SubjectIdentifier::new(subject)),
             &public_key,
         );
-        let request = same_session_request(&token, &public_key, &secret_key).await;
+        let (request, challenges) =
+            same_session_request_with_challenges(&token, &public_key, &secret_key).await;
         let cache = RedisCacheManager::new(test.environment, test.environment.cache_default_ttl())
             .await
             .unwrap();
-        cache
-            .use_challenge_token(request[field].as_str().unwrap().to_string())
+        use_challenge(&cache, &request, &challenges, field)
             .await
             .unwrap();
         let response =

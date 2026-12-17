@@ -57,7 +57,7 @@ pub async fn handler(
     // Step 1: Check authorization for the existing factor and get the backup ID.
     let (backup_id, approved_factor, oidc_session) = match &request.existing_factor_authorization {
         Authorization::Passkey { .. } => {
-            let (backup_id, approved_factor) = authenticate_existing_passkey(
+            let (backup_id, approved_factor, challenge) = authenticate_existing_passkey(
                 &backup_storage,
                 &factor_lookup,
                 &challenge_manager,
@@ -65,7 +65,7 @@ pub async fn handler(
             )
             .await?;
             redis_cache_manager
-                .use_challenge_token(request.existing_factor_challenge_token.clone())
+                .use_challenge_token(&request.existing_factor_challenge_token, &challenge)
                 .await?;
             (backup_id, approved_factor, None)
         }
@@ -149,7 +149,7 @@ async fn authenticate_existing_passkey(
     lookup: &FactorLookup,
     challenges: &ChallengeManager,
     request: &AddFactorRequest,
-) -> Result<(String, NewFactorType), ErrorResponse> {
+) -> Result<(String, NewFactorType, Vec<u8>), ErrorResponse> {
     let Authorization::Passkey { credential, .. } = &request.existing_factor_authorization else {
         return Err(AuthError::InvalidAuthorizationType.into());
     };
@@ -195,7 +195,7 @@ async fn authenticate_existing_passkey(
             request.existing_factor_challenge_token.clone(),
         )
         .await?;
-    if STANDARD.encode(challenge) != signed_challenge {
+    if STANDARD.encode(&challenge) != signed_challenge {
         return Err(ErrorResponse::bad_request(
             ErrorCode::InvalidChallenge,
             "Challenge mismatch with Turnkey activity",
@@ -207,7 +207,7 @@ async fn authenticate_existing_passkey(
             "Challenge context mismatch",
         ));
     };
-    Ok((id, new_factor_type))
+    Ok((id, new_factor_type, challenge))
 }
 
 fn verify_existing_activity(

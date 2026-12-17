@@ -15,6 +15,7 @@ use types::OidcProvider;
 #[derive(Clone)]
 pub struct RedisCacheManager {
     default_ttl: Duration,
+    used_challenge_ttl: Duration,
     redis: ConnectionManager,
 }
 
@@ -40,7 +41,12 @@ impl RedisCacheManager {
 
         tracing::info!("Redis connection pool built successfully.");
 
-        Ok(Self { default_ttl, redis })
+        Ok(Self {
+            default_ttl,
+            // Outlives the token even if the issuing pod's clock ran ahead of the verifying pod's.
+            used_challenge_ttl: environment.challenge_token_ttl() + USED_CHALLENGE_CLOCK_SKEW,
+            redis,
+        })
     }
 
     /// Creates a new sync factor token that allows to update `backup_id` and stores it
@@ -57,7 +63,7 @@ impl RedisCacheManager {
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token_bytes);
         let token = BASE64_URL_SAFE_NO_PAD.encode(token_bytes);
 
-        let token_hash = hash_token(SYNC_FACTOR_TOKEN_PREFIX, &token);
+        let token_hash = hash_token(SYNC_FACTOR_TOKEN_PREFIX, token.as_bytes());
 
         let ttl_seconds = self.default_ttl.as_secs();
         let token_data = SyncFactorTokenData::new(backup_id);
@@ -97,7 +103,7 @@ impl RedisCacheManager {
     /// * `RedisCacheError::TokenExpired` - if the token has expired
     /// * `RedisCacheError::ParseError` - if the token data cannot be parsed
     pub async fn use_sync_factor_token(&self, token: String) -> Result<String, RedisCacheError> {
-        let token_hash = hash_token(SYNC_FACTOR_TOKEN_PREFIX, &token);
+        let token_hash = hash_token(SYNC_FACTOR_TOKEN_PREFIX, token.as_bytes());
         let mut redis = self.redis.clone();
 
         // Lua script for atomic check-and-set operation
@@ -150,7 +156,7 @@ impl RedisCacheManager {
     /// # Errors
     /// * `RedisCacheError::RedisError` - if the token cannot be updated in Redis
     pub async fn unuse_sync_factor_token(&self, token: String) -> Result<(), RedisCacheError> {
-        let token_hash = hash_token(SYNC_FACTOR_TOKEN_PREFIX, &token);
+        let token_hash = hash_token(SYNC_FACTOR_TOKEN_PREFIX, token.as_bytes());
         let mut redis = self.redis.clone();
 
         // check if the key exists to not store the token otherwise
@@ -163,27 +169,40 @@ impl RedisCacheManager {
         Ok(())
     }
 
-    /// Records a hashed challenge token as used in redis to prevent replay attacks.
+    /// Records a challenge as used to prevent replay attacks.
+    ///
+    /// The key is the decrypted challenge, so every encoding of the same token maps to it, and the
+    /// client's signature over the challenge means a new key needs a new signature.
     ///
     /// # Errors
-    /// * `RedisCacheError::RedisError` - if the token cannot be inserted into Redis
-    /// * `RedisCacheError::AlreadyUsed` - if the token was already used
+    /// * `RedisCacheError::RedisError` - if the challenge cannot be recorded in Redis
+    /// * `RedisCacheError::AlreadyUsed` - if the challenge was already used
     pub async fn use_challenge_token(
         &self,
-        challenge_token: String,
+        challenge_token: &str,
+        challenge: &[u8],
     ) -> Result<(), RedisCacheError> {
-        let token_hash = hash_token(USED_CHALLENGE_PREFIX, &challenge_token);
-        let ttl_seconds = self.default_ttl.as_secs();
+        self.set_once(&hash_token(USED_CHALLENGE_PAYLOAD_PREFIX, challenge))
+            .await?;
+        // TODO: remove once no pod in any environment keys used challenges on the token text.
+        // Until then, tokens burned by older pods stay burned here, and vice versa on rollback.
+        self.set_once(&hash_token(
+            USED_CHALLENGE_PREFIX,
+            challenge_token.as_bytes(),
+        ))
+        .await
+    }
 
-        // Try to set the token with NX (not exists) option to prevent duplicates
+    /// Atomically creates `key` with the used-challenge TTL, failing if it already exists.
+    async fn set_once(&self, key: &str) -> Result<(), RedisCacheError> {
         let mut redis = self.redis.clone();
         let result = redis
             .set_options(
-                &token_hash,
+                key,
                 true,
                 SetOptions::default()
-                    .with_expiration(SetExpiry::EX(ttl_seconds))
-                    .conditional_set(ExistenceCheck::NX), // critical to ensure tokens are only used once
+                    .with_expiration(SetExpiry::EX(self.used_challenge_ttl.as_secs()))
+                    .conditional_set(ExistenceCheck::NX),
             )
             .await?;
 
@@ -206,7 +225,10 @@ impl RedisCacheManager {
         nonce: &str,
         oidc_provider: &OidcProvider,
     ) -> Result<(), RedisCacheError> {
-        let token_hash = hash_token(USED_OIDC_NONCE_PREFIX, &format!("{oidc_provider}:{nonce}"));
+        let token_hash = hash_token(
+            USED_OIDC_NONCE_PREFIX,
+            format!("{oidc_provider}:{nonce}").as_bytes(),
+        );
 
         // Nonces may be indefinitely valid, in a regular OIDC flow, the nonce would be created by the RP and short-lived,
         // but this nonce depends on Turnkey, so we can't depend on a server-side expiration.
@@ -268,9 +290,9 @@ impl RedisCacheManager {
 }
 
 /// Hashes a token using SHA-256 and returns the hex representation
-fn hash_token(prefix: &str, token: &str) -> String {
+fn hash_token(prefix: &str, token: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
+    hasher.update(token);
     format!("{prefix}#{:x}", hasher.finalize())
 }
 
@@ -315,6 +337,8 @@ impl SyncFactorTokenData {
 
 const SYNC_FACTOR_TOKEN_PREFIX: &str = "syncFactorToken";
 const USED_CHALLENGE_PREFIX: &str = "usedChallengeHash";
+const USED_CHALLENGE_PAYLOAD_PREFIX: &str = "usedChallengePayloadHash";
+const USED_CHALLENGE_CLOCK_SKEW: Duration = Duration::from_mins(1);
 const USED_OIDC_NONCE_PREFIX: &str = "usedOidcNonceHash";
 
 #[derive(thiserror::Error, Debug)]
@@ -518,16 +542,132 @@ mod tests {
             .unwrap();
 
         let challenge_token = format!("my_one_time_challenge_token_{}", uuid::Uuid::new_v4());
+        let challenge = uuid::Uuid::new_v4().into_bytes();
 
         // first time it succeeds
         token_manager
-            .use_challenge_token(challenge_token.clone())
+            .use_challenge_token(&challenge_token, &challenge)
             .await
             .unwrap();
 
         // second time it fails
-        let result = token_manager.use_challenge_token(challenge_token).await;
+        let result = token_manager
+            .use_challenge_token(&challenge_token, &challenge)
+            .await;
         assert!(matches!(result, Err(RedisCacheError::AlreadyUsed)));
+    }
+
+    #[tokio::test]
+    async fn test_challenge_reuse_under_different_token_text_is_rejected() {
+        let environment = Environment::development(None);
+        let token_manager = RedisCacheManager::new(environment, environment.cache_default_ttl())
+            .await
+            .unwrap();
+        let challenge = uuid::Uuid::new_v4().into_bytes();
+
+        token_manager
+            .use_challenge_token(
+                &format!("original_token_text_{}", uuid::Uuid::new_v4()),
+                &challenge,
+            )
+            .await
+            .unwrap();
+
+        let result = token_manager
+            .use_challenge_token(
+                &format!("altered_token_text_{}", uuid::Uuid::new_v4()),
+                &challenge,
+            )
+            .await;
+        assert!(matches!(result, Err(RedisCacheError::AlreadyUsed)));
+    }
+
+    #[tokio::test]
+    async fn test_token_burned_by_text_keyed_pod_stays_burned_both_ways() {
+        let environment = Environment::development(None);
+        let token_manager = RedisCacheManager::new(environment, environment.cache_default_ttl())
+            .await
+            .unwrap();
+        let mut redis = token_manager.redis.clone();
+
+        // A pod that only keys on the token text burned this token before the deploy.
+        let burned_token = format!("burned_token_{}", uuid::Uuid::new_v4());
+        token_manager
+            .set_once(&hash_token(USED_CHALLENGE_PREFIX, burned_token.as_bytes()))
+            .await
+            .unwrap();
+        let result = token_manager
+            .use_challenge_token(&burned_token, &uuid::Uuid::new_v4().into_bytes())
+            .await;
+        assert!(matches!(result, Err(RedisCacheError::AlreadyUsed)));
+
+        // After a rollback, such a pod must see tokens burned here as used.
+        let token = format!("token_{}", uuid::Uuid::new_v4());
+        token_manager
+            .use_challenge_token(&token, &uuid::Uuid::new_v4().into_bytes())
+            .await
+            .unwrap();
+        let legacy_key = hash_token(USED_CHALLENGE_PREFIX, token.as_bytes());
+        assert!(redis.exists(&legacy_key).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_used_challenge_outlives_the_token() {
+        let environment = Environment::development(None);
+        // A short default TTL must not shorten replay protection.
+        let token_manager = RedisCacheManager::new(environment, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let mut redis = token_manager.redis.clone();
+        let challenge = uuid::Uuid::new_v4().into_bytes();
+        let token = format!("token_{}", uuid::Uuid::new_v4());
+
+        token_manager
+            .use_challenge_token(&token, &challenge)
+            .await
+            .unwrap();
+
+        for key in [
+            hash_token(USED_CHALLENGE_PAYLOAD_PREFIX, &challenge),
+            hash_token(USED_CHALLENGE_PREFIX, token.as_bytes()),
+        ] {
+            let ttl = redis.ttl(&key).await.unwrap().raw();
+            let ttl = Duration::from_secs(ttl.try_into().unwrap());
+            assert!(ttl > environment.challenge_token_ttl(), "{key}: {ttl:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_use_of_one_challenge_succeeds_once() {
+        let environment = Environment::development(None);
+        let token_manager = RedisCacheManager::new(environment, environment.cache_default_ttl())
+            .await
+            .unwrap();
+        let challenge = uuid::Uuid::new_v4().into_bytes();
+
+        let handles: Vec<_> = (0..10)
+            .map(|i| {
+                let token_manager = token_manager.clone();
+                tokio::spawn(async move {
+                    token_manager
+                        .use_challenge_token(
+                            &format!("token_text_{i}_{}", uuid::Uuid::new_v4()),
+                            &challenge,
+                        )
+                        .await
+                })
+            })
+            .collect();
+
+        let mut successes = 0;
+        for handle in handles {
+            match handle.await.unwrap() {
+                Ok(()) => successes += 1,
+                Err(RedisCacheError::AlreadyUsed) => {}
+                Err(err) => panic!("unexpected error: {err:?}"),
+            }
+        }
+        assert_eq!(successes, 1);
     }
 
     #[tokio::test]

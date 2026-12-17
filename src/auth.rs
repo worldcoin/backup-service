@@ -276,7 +276,7 @@ impl AuthHandler {
 
         // Step 5: Track the used challenge to prevent replay attacks
         self.redis_cache_manager
-            .use_challenge_token(challenge_token)
+            .use_challenge_token(&challenge_token, &challenge_token_payload)
             .await?;
 
         Ok(AuthenticationResult {
@@ -365,7 +365,7 @@ impl AuthHandler {
         // Step 5: Mark the challenge token as used to prevent replay attacks
         // This ensures each challenge can only be used once
         self.redis_cache_manager
-            .use_challenge_token(challenge_token)
+            .use_challenge_token(&challenge_token, &challenge_token_payload)
             .await?;
 
         // Step 6: Return the validated factor and its lookup key

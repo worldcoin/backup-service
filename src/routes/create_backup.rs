@@ -28,12 +28,12 @@ const BACKUP_ACCOUNT_PROOF_METRIC: &str = "backup_account_proof_total";
 
 /// Verifies ownership over the provided `backup_account_id`.
 ///
-/// Returns the challenge token to consume once the create commits.
+/// Returns the challenge token and its challenge, to consume once the create commits.
 async fn verify_backup_account_proof(
     environment: Environment,
     challenge_manager: &ChallengeManager,
     request: &CreateBackupRequest,
-) -> Result<Option<String>, ErrorResponse> {
+) -> Result<Option<(String, Vec<u8>)>, ErrorResponse> {
     let (token, signature) = match (
         request.backup_account_challenge_token.as_deref(),
         request.backup_account_signature.as_deref(),
@@ -85,7 +85,7 @@ async fn verify_backup_account_proof(
             );
         })?;
 
-    Ok(Some(token.to_string()))
+    Ok(Some((token.to_string(), challenge)))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -140,8 +140,8 @@ pub async fn handler(
     }
 
     // Step 2: Verify ownership of the requested backup account ID, before spending any work on
-    // the factors. Returns the token to burn once the create commits.
-    let backup_account_proof_token =
+    // the factors. Returns the challenge to burn once the create commits.
+    let backup_account_proof =
         verify_backup_account_proof(environment, &challenge_manager, &request).await?;
 
     // Step 3: Verify the main authentication factor
@@ -202,8 +202,11 @@ pub async fn handler(
     // Step 6: Burn the Backup Account challenge token. Done inside the create lock so the same
     // proof cannot be spent twice concurrently, and before any mutation: a create that fails past
     // this point needs a fresh challenge.
-    if let Some(token) = backup_account_proof_token {
-        if let Err(err) = redis_cache_manager.use_challenge_token(token).await {
+    if let Some((token, challenge)) = backup_account_proof {
+        if let Err(err) = redis_cache_manager
+            .use_challenge_token(&token, &challenge)
+            .await
+        {
             let result = if matches!(err, RedisCacheError::AlreadyUsed) {
                 "replayed"
             } else {
