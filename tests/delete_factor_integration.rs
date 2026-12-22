@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::common::generate_random_backup_id;
@@ -10,7 +11,6 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::Client as S3Client;
 use axum::http::StatusCode;
-use backup_service::backup_metadata::FactorKind;
 use backup_service::environment::Environment;
 use backup_service::factor_lookup::{FactorToLookup, ReadConsistency};
 use base64::engine::general_purpose::STANDARD;
@@ -540,64 +540,48 @@ async fn test_remove_sync_factor_etag_concurrency() {
     // Wait for all operations to complete
     let results = future::join_all([handle1, handle2, handle3]).await;
 
-    // Extract the results
-    let first = results[0].as_ref().unwrap();
-    let second = results[1].as_ref().unwrap();
-    let third = results[2].as_ref().unwrap();
+    let outcomes = [
+        (&sync_factor1.id, results[0].as_ref().unwrap()),
+        (&sync_factor2.id, results[1].as_ref().unwrap()),
+        (&sync_factor3.id, results[2].as_ref().unwrap()),
+    ];
 
-    // Count successes and failures
-    let successes = [first, second, third].iter().filter(|r| r.is_ok()).count();
-    let failures = [first, second, third].iter().filter(|r| r.is_err()).count();
-
-    // Exactly one operation should succeed, the others should fail due to eTag mismatch
-    assert_eq!(successes, 1, "Expected exactly one operation to succeed");
-    assert_eq!(
-        failures, 2,
-        "Expected exactly two operations to fail due to eTag mismatch"
+    // A deletion can read the ETag written by another deletion that finished first.
+    // Every successful removal must be reflected in the final metadata.
+    let expected_remaining: BTreeSet<_> = outcomes
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .map(|(factor_id, _)| *factor_id)
+        .collect();
+    assert!(
+        expected_remaining.len() < outcomes.len(),
+        "Expected at least one removal to succeed"
     );
 
-    // Verify that the failed operations are due to PutObjectError with PreconditionFailed
-    for result in [first, second, third] {
+    for (_, result) in outcomes {
         if let Err(err) = result {
             match err {
-                backup_service::backup_storage::BackupManagerError::PutObjectError(sdk_err) => {
-                    match sdk_err {
-                        aws_sdk_s3::error::SdkError::ServiceError(service_err) => {
-                            assert_eq!(service_err.err().code(), Some("PreconditionFailed"));
-                        }
-                        _ => panic!(
-                            "Expected ServiceError with PreconditionFailed, got: {sdk_err:?}"
-                        ),
-                    }
+                backup_service::backup_storage::BackupManagerError::PutObjectError(
+                    SdkError::ServiceError(service_err),
+                ) => {
+                    assert_eq!(service_err.err().code(), Some("PreconditionFailed"));
                 }
-                _ => panic!("Expected PutObjectError, got: {err:?}"),
+                _ => panic!("Expected PutObjectError with PreconditionFailed, got: {err:?}"),
             }
         }
     }
 
-    // Verify that exactly two sync factors remain in the backup
     let final_metadata = backup_storage
         .get_metadata_by_backup_id(&backup_id)
         .await
         .unwrap()
         .unwrap()
         .0;
-
-    assert_eq!(final_metadata.sync_factors.len(), 2);
-
-    // print remaining factors
-    // high likelihood that the removed factor is the one with the public key "public-key-1", but we don't assert as it's not deterministic
-    let remaining_factors = final_metadata
+    let actual_remaining: BTreeSet<_> = final_metadata
         .sync_factors
         .iter()
-        .map(|f| {
-            let kind = f.kind.clone();
-            match kind {
-                FactorKind::EcKeypair { public_key } => public_key,
-                _ => panic!("Expected EcKeypair, got: {kind:?}"),
-            }
-        })
-        .collect::<Vec<_>>();
-
-    println!("remaining factors: {remaining_factors:?}");
+        .map(|factor| &factor.id)
+        .collect();
+    assert_eq!(final_metadata.sync_factors.len(), expected_remaining.len());
+    assert_eq!(actual_remaining, expected_remaining);
 }
